@@ -221,7 +221,7 @@ int RunWindowLoop(Host& host, Blitter& blitter, const std::string& title)
       host.RenderFrame(blitter, dt);
       Present(blitter.GetFrame(), clientW, clientH);
 
-      if (s_autoSize && !s_sizeApplied && framesSinceSizeCheck++ > 2)
+      if (s_autoSize && !s_sizeApplied && framesSinceSizeCheck++ > 2 && host.GetLastRenderedCount() > 0)
       {
          // Nothing was resized so far: the renderer reported its artwork extent, match the window
          const float srcW = blitter.GetLastSrcWidth(), srcH = blitter.GetLastSrcHeight();

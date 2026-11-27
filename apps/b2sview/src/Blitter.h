@@ -58,7 +58,6 @@ public:
 
    // Artwork extent reported by the renderers, updated by the host after each rendered frame
    float m_lastSrcWidth = 0.f, m_lastSrcHeight = 0.f;
-   unsigned long long m_drawImageCalls = 0;
 
    struct Surface
    {

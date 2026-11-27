@@ -94,6 +94,7 @@ public:
    // render into the given framebuffer (RGBA8, top left origin). dt is the frame duration in
    // seconds (the demo consumes it). Returns the number of renderers which drew something.
    int RenderFrame(Blitter& blitter, float dt);
+   int GetLastRenderedCount() const { return m_lastRenderedCount; }
 
    // Release the script object, unload the plugin (stops its document file writer thread)
    void Stop();

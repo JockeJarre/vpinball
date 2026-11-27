@@ -98,7 +98,6 @@ void Blitter::DrawImage(VPXRenderContext2D* ctx, VPXTexture texture, const float
    if (alpha <= 0.f)
       return;
    Blitter* self = static_cast<Blitter*>(ctx->rendererData);
-   self->m_drawImageCalls++;
    const TextureBlock* const tex = Tex::AsBlock(const_cast<VPXTexture>(texture));
    if (tex == nullptr || tex->data.empty() || tex->info.width == 0 || tex->info.height == 0)
       return;

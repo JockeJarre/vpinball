@@ -286,9 +286,24 @@ Host::~Host()
    Stop();
 }
 
+namespace {
+   // UTF-8 string to path, without the deprecated std::filesystem::u8path
+   std::filesystem::path Utf8Path(const std::string& utf8)
+   {
+#ifdef _WIN32
+      const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+      std::wstring w(static_cast<size_t>(std::max(0, n - 1)), L'\0');
+      MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, w.data(), n);
+      return std::filesystem::path(w);
+#else
+      return std::filesystem::path(utf8);
+#endif
+   }
+}
+
 bool Host::Start()
 {
-   const std::filesystem::path b2sPath = std::filesystem::u8path(m_options.b2sPath);
+   const std::filesystem::path b2sPath = Utf8Path(m_options.b2sPath);
    std::error_code ec;
    if (!std::filesystem::exists(b2sPath, ec))
    {
@@ -444,7 +459,7 @@ void Host::ApplyRendererSettings()
 void Host::ScanAnimationNames()
 {
    // The demo plays the animations declared by the document (same XML the plugin data model reads)
-   std::ifstream file(std::filesystem::u8path(m_b2sPath), std::ios::binary);
+   std::ifstream file(Utf8Path(m_b2sPath), std::ios::binary);
    if (!file)
       return;
    const std::string buffer((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -506,7 +521,7 @@ int Host::RenderFrame(Blitter& blitter, const float dt)
       const int rc = renderer.Render(&rendererCtx, renderer.context);
       if (getenv("B2SVIEW_DEBUG_RENDER") != nullptr)
          std::ignore = std::fprintf(stderr, "b2sview: render %s -> rc=%d src=%.0fx%.0f out=%.0fx%.0f\n", renderer.name, rc, rendererCtx.srcWidth, rendererCtx.srcHeight, rendererCtx.outWidth, rendererCtx.outHeight);
-      if (rc == 0)
+      if (rc != 0) // the ancillary renderer returns true when it drew something
       {
          m_lastRenderedCount++;
          // The renderer reports the artwork extent through the context, the window layer uses it
@@ -520,13 +535,6 @@ int Host::RenderFrame(Blitter& blitter, const float dt)
    }
 
    m_pluginManager->ProcessAsyncCallbacks();
-   if (getenv("B2SVIEW_DEBUG_RENDER") != nullptr)
-   {
-      unsigned long long hash = 1469598103934665603ull;
-      for (size_t i = 0; i < blitter.GetFrame().size(); i += 997)
-         hash = (hash ^ blitter.GetFrame()[i]) * 1099511628211ull;
-      std::ignore = std::fprintf(stderr, "b2sview dbg: draws=%llu hash=%llx\n", blitter.m_drawImageCalls, hash);
-   }
    return m_lastRenderedCount;
 }
 
