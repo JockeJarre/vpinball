@@ -1,0 +1,100 @@
+# Builds the standalone b2sview Windows executable (statically linked B2S plugin,
+# CPU blitter, Win32/GDI window). Manually runnable from any branch, and run on
+# pull requests touching the viewer.
+name: b2sview
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: "Build configuration"
+        required: false
+        default: Release
+        type: choice
+        options: [Release, Debug]
+  pull_request:
+    paths:
+      - apps/b2sview/**
+      - plugins/b2s/**
+      - plugins/plugins/**
+      - .github/workflows/b2sview.yml
+  push:
+    branches: [master]
+    paths:
+      - apps/b2sview/**
+      - plugins/b2s/**
+      - plugins/plugins/**
+      - .github/workflows/b2sview.yml
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: b2sview ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            arch: x64
+          - platform: windows-mingw
+            arch: x64
+    steps:
+      - uses: actions/checkout@v6
+      - if: matrix.platform == 'windows'
+        uses: microsoft/setup-msbuild@v3
+      - if: matrix.platform == 'windows-mingw'
+        name: Install the mingw toolchain
+        run: /c/msys64/usr/bin/bash.exe -l -c "pacman -S --noconfirm --needed make diffutils mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-tools"
+      - name: Fetch the third party headers
+        # The standalone viewer project compiles a few third party sources which live in
+        # third-party/include, provided by tools/external.sh in a full dependency checkout and
+        # not committed. Download them raw: cloning with git would reuse the credentials
+        # injected by actions/checkout, which are rejected by other repositories
+        run: |
+          mkdir -p third-party/include/tinyxml2
+          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o third-party/include/stb_image.h
+          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h -o third-party/include/stb_image_write.h
+          curl -fsSL https://raw.githubusercontent.com/leethomason/tinyxml2/10.0.0/tinyxml2.h -o third-party/include/tinyxml2/tinyxml2.h
+          curl -fsSL https://raw.githubusercontent.com/leethomason/tinyxml2/10.0.0/tinyxml2.cpp -o third-party/include/tinyxml2/tinyxml2.cpp
+          mkdir -p third-party/include/pinmame
+          curl -fsSL https://raw.githubusercontent.com/vpinball/pinmame/master/src/libpinmame/PinMAMEPlugin.h -o third-party/include/pinmame/PinMAMEPlugin.h
+      - name: Build (MSVC)
+        if: matrix.platform == 'windows'
+        run: |
+          cmake -S apps/b2sview -B build -A x64
+          cmake --build build --config "${{ inputs.config || 'Release' }}" --target b2sview --parallel
+      - name: Build (mingw)
+        if: matrix.platform == 'windows-mingw'
+        run: |
+          CURRENT_DIR="$(pwd)"
+          MSYSTEM=UCRT64 /c/msys64/usr/bin/bash.exe -l -c "
+            cd \"${CURRENT_DIR}\" &&
+            cmake -S apps/b2sview -B build -DCMAKE_BUILD_TYPE=${{ inputs.config || 'Release' }} &&
+            cmake --build build --target b2sview -- -j\$(nproc)
+          "
+      - name: Smoke test
+        # Console headless run: --help must print the usage, the GUI is not needed
+        run: |
+          if [ -f build/b2sview.exe ]; then EXE=build/b2sview.exe; else EXE=build/"${{ inputs.config || 'Release' }}"/b2sview.exe; fi
+          "$EXE" --help
+      - name: Package
+        run: |
+          mkdir -p staging
+          if [ -f build/b2sview.exe ]; then cp build/b2sview.exe staging/; else cp build/"${{ inputs.config || 'Release' }}"/b2sview.exe staging/; fi
+          if [ "${{ matrix.platform }}" = "windows-mingw" ]; then
+            # The mingw built executable needs its C/C++ runtime DLLs next to it (the MSVC build
+            # uses a static runtime and needs none)
+            cp /c/msys64/ucrt64/bin/libstdc++-6.dll staging/
+            cp /c/msys64/ucrt64/bin/libgcc_s_seh-1.dll staging/
+            cp /c/msys64/ucrt64/bin/libwinpthread-1.dll staging/
+          fi
+          cd staging
+          7z a -tzip "../b2sview-${{ matrix.platform }}-${{ matrix.arch }}-${{ inputs.config || 'Release' }}.zip" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: b2sview-${{ matrix.platform }}-${{ matrix.arch }}-${{ inputs.config || 'Release' }}
+          path: b2sview-${{ matrix.platform }}-${{ matrix.arch }}-${{ inputs.config || 'Release' }}.zip
+          archive: false
