@@ -52,7 +52,8 @@ namespace
          "  --exit-after S     windowed: close after S seconds\n";
    }
 
-   bool ParseArgs(const int argc, char* argv[], Options& options)
+   // returns true to run, false on a usage error, 2 when only the usage was requested
+   int ParseArgs(const int argc, char* argv[], Options& options)
    {
       for (int i = 1; i < argc; i++)
       {
@@ -74,7 +75,7 @@ namespace
          if (arg == "--help" || arg == "-h")
          {
             PrintUsage();
-            return false;
+            return 2;
          }
          else if (arg == "--width") { if (!next(options.width)) return false; }
          else if (arg == "--height") { if (!next(options.height)) return false; }
@@ -151,7 +152,10 @@ namespace
 int main(int argc, char* argv[])
 {
    Options options;
-   if (!ParseArgs(argc, argv, options))
+   const int args = ParseArgs(argc, argv, options);
+   if (args == 2)
+      return 0; // usage only
+   if (args == 0)
       return 1;
 
    Host host(options);
