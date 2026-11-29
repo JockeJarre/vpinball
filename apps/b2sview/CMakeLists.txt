@@ -76,7 +76,7 @@ target_include_directories(b2sview PRIVATE
 if(WIN32)
    target_link_libraries(b2sview PRIVATE user32 gdi32)
    # The Win32 window loop needs a recent enough Vista+ API level
-   target_compile_definitions(b2sview PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+   target_compile_definitions(b2sview PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00 UNICODE _UNICODE)
 endif()
 
 find_package(Threads REQUIRED)

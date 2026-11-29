@@ -66,7 +66,7 @@ namespace
          if (s_autoSize)
          {
             const LONG style = GetWindowLong(s_hwnd, GWL_STYLE);
-            const RECT rc { 0, 0, width, height };
+            RECT rc { 0, 0, width, height };
             AdjustWindowRect(&rc, style, FALSE);
             MoveWindow(s_hwnd, 0, 0, rc.right - rc.left, rc.bottom - rc.top, TRUE);
          }

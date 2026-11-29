@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846 // MSVC does not provide it without _USE_MATH_DEFINES
+#endif
 #include <cstring>
 #include <cstdlib>
 
