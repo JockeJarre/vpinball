@@ -13,6 +13,13 @@
 
 #include "tinyxml2/tinyxml2.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // MultiByteToWideChar for the UTF-8 path helpers
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
