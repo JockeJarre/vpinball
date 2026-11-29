@@ -159,7 +159,7 @@ int RunWindowLoop(Host& host, Blitter& blitter, const std::string& title)
          auto* e = reinterpret_cast<Enum*>(lp);
          if (--e->index <= 0) { *e->out = monitor; return FALSE; }
          return TRUE;
-      }, nullptr, nullptr, reinterpret_cast<LPARAM>(&e)); // hdc,prgRect are optional
+      }, reinterpret_cast<LPARAM>(&e));
       if (monitor != nullptr)
       {
          MONITORINFO mi { sizeof(mi) };
