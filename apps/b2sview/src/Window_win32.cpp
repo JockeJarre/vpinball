@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -215,15 +216,17 @@ int RunWindowLoop(Host& host, Blitter& blitter, const std::string& title)
          host.GetServer().Call("B2SPulseData", 1);
       }
 
-      // Keep the blitter framebuffer at the client size, auto sizing the window to the artwork
-      // extent reported by the renderer on the first rendered frames
+      // Keep the blitter framebuffer and the GDI surface at the client size. The window is grown
+      // to the artwork extent (the renderer reports it) on the first frame which rendered
+      // something, the file being loaded asynchronously by the plugin
       blitter.Resize(clientW, clientH);
-      host.RenderFrame(blitter, dt);
+      const int rendered = host.RenderFrame(blitter, dt);
+      CreateOrUpdateBitmap(clientW, clientH);
       Present(blitter.GetFrame(), clientW, clientH);
 
-      if (s_autoSize && !s_sizeApplied && framesSinceSizeCheck++ > 2 && host.GetLastRenderedCount() > 0)
+      if (s_autoSize && !s_sizeApplied && rendered > 0)
       {
-         // Nothing was resized so far: the renderer reported its artwork extent, match the window
+         // The renderer reported its artwork extent, match the window client area to it
          const float srcW = blitter.GetLastSrcWidth(), srcH = blitter.GetLastSrcHeight();
          if (srcW > 1.f && srcH > 1.f)
          {
@@ -232,8 +235,12 @@ int RunWindowLoop(Host& host, Blitter& blitter, const std::string& title)
             AdjustWindowRect(&rc2, style, FALSE);
             MoveWindow(s_hwnd, x, y, rc2.right - rc2.left, rc2.bottom - rc2.top, TRUE);
             s_sizeApplied = true;
+            if (getenv("B2SVIEW_DEBUG_RENDER") != nullptr)
+               std::fprintf(stderr, "b2sview: window resized to the artwork %dx%d\n", w, h);
          }
       }
+      if (getenv("B2SVIEW_DEBUG_RENDER") != nullptr && (framesSinceSizeCheck++ & 127) == 0)
+         std::fprintf(stderr, "b2sview: frame %d rendered=%d client=%dx%d src=%.0fx%.0f\n", framesSinceSizeCheck, rendered, clientW, clientH, blitter.GetLastSrcWidth(), blitter.GetLastSrcHeight());
 
       if (options.exitAfterS > 0 && std::chrono::duration<float>(now - start).count() >= static_cast<float>(options.exitAfterS))
          break;
