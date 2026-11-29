@@ -154,10 +154,10 @@ int RunWindowLoop(Host& host, Blitter& blitter, const std::string& title)
    if (options.screenIndex > 0)
    {
       struct Enum { int index; HMONITOR* out; } e { options.screenIndex, &monitor };
-      EnumMonitors([](HMONITOR m, HMONITOR, LPARAM lp) -> BOOL
+      EnumMonitors([](HMONITOR monitor, HDC, LPRECT, LPARAM lp) -> BOOL
       {
          auto* e = reinterpret_cast<Enum*>(lp);
-         if (--e->index <= 0) { *e->out = m; return FALSE; }
+         if (--e->index <= 0) { *e->out = monitor; return FALSE; }
          return TRUE;
       }, reinterpret_cast<LPARAM>(&e));
       if (monitor != nullptr)
