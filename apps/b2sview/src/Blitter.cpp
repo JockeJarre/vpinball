@@ -66,8 +66,13 @@ const float* Blitter::SrgbLut() { return s_lut.toLinear; }
 
 void Blitter::InitFromEnv()
 {
-   m_srcYIsDown = getenv("B2SVIEW_SRC_YDOWN") != nullptr;
-   m_texIsFlippedV = getenv("B2SVIEW_TEX_FLIP") != nullptr;
+   // The contract the plugin draws with (verified against the fixtures): the source space quads use
+   // the .directb2S file coordinates, origin top left, y growing downwards, and the texture V axis
+   // runs from the bottom of the image (as an engine uploading images to a y up render target
+   // stores them), which is what makes the grill crop (texY = grillHeight) cut the bottom band.
+   // Set the environment variables to 0 to probe the other conventions.
+   m_srcYIsDown = getenv("B2SVIEW_SRC_YDOWN") == nullptr || getenv("B2SVIEW_SRC_YDOWN")[0] != '0';
+   m_texIsFlippedV = getenv("B2SVIEW_TEX_FLIP") == nullptr || getenv("B2SVIEW_TEX_FLIP")[0] != '0';
 }
 
 void Blitter::Resize(const int width, const int height)

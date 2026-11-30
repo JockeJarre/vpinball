@@ -48,10 +48,17 @@ namespace
       }
       if (width <= 0 || height <= 0)
          return;
+      if (s_memDc != nullptr)
+      {
+         DeleteDC(s_memDc);
+         s_memDc = nullptr;
+      }
       s_fbW = width;
       s_fbH = height;
-      s_memDc = GetDC(s_hwnd);
-      s_memBmp = CreateCompatibleBitmap(s_memDc, width, height);
+      HDC screenDc = GetDC(s_hwnd);
+      s_memDc = CreateCompatibleDC(screenDc);
+      s_memBmp = CreateCompatibleBitmap(screenDc, width, height);
+      ReleaseDC(s_hwnd, screenDc);
       SelectObject(s_memDc, s_memBmp);
       s_bmpInfo = BITMAPINFO { };
       s_bmpInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -59,7 +66,13 @@ namespace
       s_bmpInfo.bmiHeader.biHeight = -height; // top down rows, matching the blitter framebuffer
       s_bmpInfo.bmiHeader.biPlanes = 1;
       s_bmpInfo.bmiHeader.biBitCount = 32;
-      s_bmpInfo.bmiHeader.biCompression = BI_RGB;
+      // The framebuffer is byte ordered R,G,B,A: BI_RGB would read it as B,G,R,A and swap red and
+      // blue (a red backglass turning blue), so the channel masks are given explicitly
+      s_bmpInfo.bmiHeader.biCompression = BI_BITFIELDS;
+      DWORD* masks = reinterpret_cast< DWORD* >(&s_bmpInfo.bmiColors[0]);
+      masks[0] = 0x000000FF; // red
+      masks[1] = 0x0000FF00; // green
+      masks[2] = 0x00FF0000; // blue
       if (!s_sizeApplied)
       {
          // First sized frame: grow the window client area to the frame (auto size mode)
