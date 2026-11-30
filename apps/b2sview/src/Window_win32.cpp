@@ -19,6 +19,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "stb_image_write.h"
 #include <windows.h>
 
 namespace B2SView
@@ -30,6 +31,7 @@ namespace
    HDC s_memDc = nullptr;
    HBITMAP s_memBmp = nullptr;
    BITMAPINFO s_bmpInfo { };
+   std::vector<uint8_t> s_scratch; // B,G,R,A copy of the framebuffer for GDI
    int s_fbW = 0, s_fbH = 0;
    bool s_wantClose = false;
    std::atomic<int> s_pressedKey = 0;
@@ -66,13 +68,8 @@ namespace
       s_bmpInfo.bmiHeader.biHeight = -height; // top down rows, matching the blitter framebuffer
       s_bmpInfo.bmiHeader.biPlanes = 1;
       s_bmpInfo.bmiHeader.biBitCount = 32;
-      // The framebuffer is byte ordered R,G,B,A: BI_RGB would read it as B,G,R,A and swap red and
-      // blue (a red backglass turning blue), so the channel masks are given explicitly
-      s_bmpInfo.bmiHeader.biCompression = BI_BITFIELDS;
-      DWORD* masks = reinterpret_cast< DWORD* >(&s_bmpInfo.bmiColors[0]);
-      masks[0] = 0x000000FF; // red
-      masks[1] = 0x0000FF00; // green
-      masks[2] = 0x00FF0000; // blue
+      s_bmpInfo.bmiHeader.biCompression = BI_RGB;
+      s_scratch.resize(static_cast< size_t >(width) * static_cast< size_t >(height) * 4);
       if (!s_sizeApplied)
       {
          // First sized frame: grow the window client area to the frame (auto size mode)
@@ -87,10 +84,28 @@ namespace
       }
    }
 
-   void Present(const std::vector<uint8_t>& frame, const int clientW, const int clientH)
+   // The blitter framebuffer is byte ordered R,G,B,A, GDI BI_RGB 32 bit DIBs are B,G,R,A: swap the
+   // red and the blue channel into the scratch buffer (a red backglass turned blue without this)
+   const std::vector<uint8_t>* ToBgra(const std::vector<uint8_t>& frame)
+   {
+      const size_t n = frame.size();
+      if (s_scratch.size() != n)
+         return &frame;
+      for (size_t i = 0; i < n; i += 4)
+      {
+         s_scratch[i] = frame[i + 2];
+         s_scratch[i + 1] = frame[i + 1];
+         s_scratch[i + 2] = frame[i];
+         s_scratch[i + 3] = frame[i + 3];
+      }
+      return &s_scratch;
+   }
+
+   void Present(const std::vector<uint8_t>& frameIn, const int clientW, const int clientH)
    {
       if (s_memDc == nullptr || s_fbW <= 0 || s_fbH <= 0)
          return;
+      const std::vector<uint8_t>& frame = *ToBgra(frameIn);
       const int wndW = std::max(1, clientW), wndH = std::max(1, clientH);
       // Fast path: 1:1, blit the whole frame
       if (wndW == s_fbW && wndH == s_fbH)
@@ -223,6 +238,14 @@ int RunWindowLoop(Host& host, Blitter& blitter, const std::string& title)
          host.GetServer().Call("B2SSetScorePlayer1", 1000000 + static_cast<int>(std::chrono::duration<float>(now - start).count() * 137000.f));
       else if (key == 'A')
          host.GetServer().Call("B2SPulseData", 1);
+      else if (key == 'S')
+      {
+         // Write the blitter framebuffer to a PNG: separates "the renderer drew nothing" from
+         // "the renderer drew, the window shows nothing"
+         const char* name = "b2sview-shot.png";
+         const int res = stbi_write_png(name, blitter.GetWidth(), blitter.GetHeight(), 4, blitter.GetFrame().data(), blitter.GetWidth() * 4);
+         std::fprintf(stderr, "b2sview: screenshot %s (%s, %dx%d)\n", name, res ? "written" : "FAILED", blitter.GetWidth(), blitter.GetHeight());
+      }
       else if (key == VK_SPACE)
       {
          // Manually trigger a lamp sweep pulse
