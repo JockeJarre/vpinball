@@ -86,6 +86,7 @@ namespace
          else if (arg == "--no-demo") options.demo = false;
          else if (arg == "--keep-aspect") options.keepAspectRatio = true;
          else if (arg == "--grill") options.showGrill = true;
+         else if (arg == "--no-grill") options.showGrill = false;
          else if (arg == "--no-seg-upgraded") options.upgradedSegRendering = false;
          else if (arg == "--headless") options.headless = true;
          else if (arg == "--out") { if (i + 1 >= argc) return false; options.outDir = argv[++i]; }

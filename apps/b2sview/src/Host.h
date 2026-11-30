@@ -43,7 +43,7 @@ struct Options
    int screenIndex = 0;       // monitor index (0 = primary, Windows only)
    bool demo = true;          // drive lamps/scores/animations from the built in demo
    bool keepAspectRatio = false;
-   bool showGrill = false;
+   bool showGrill = true; // the plugin ShowGrill default: the grill band of the artwork is shown
    bool upgradedSegRendering = true;
    bool headless = false;     // no window, write PNG dumps
    int headlessFrames = 60;   // number of dumped frames

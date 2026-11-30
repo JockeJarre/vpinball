@@ -64,6 +64,12 @@ namespace
 
 const float* Blitter::SrgbLut() { return s_lut.toLinear; }
 
+void Blitter::InitFromEnv()
+{
+   m_srcYIsDown = getenv("B2SVIEW_SRC_YDOWN") != nullptr;
+   m_texIsFlippedV = getenv("B2SVIEW_TEX_FLIP") != nullptr;
+}
+
 void Blitter::Resize(const int width, const int height)
 {
    if (width == m_width && height == m_height)
@@ -119,8 +125,10 @@ void Blitter::blitQuad(const Surface& target, const TextureBlock& tex, const flo
    const float sy = target.srcHeight > 0.f ? target.outHeight / target.srcHeight : 1.f;
    // Source space is y up, origin bottom left (VPX render space), the target framebuffer is y
    // down, origin top left: the source y axis is flipped by this mapping
-   const float px = srcX * sx, py = (target.srcHeight - srcY) * sy;
-   const float qx = (srcX + srcW) * sx, qy = (target.srcHeight - srcY - srcH) * sy;
+   const float eA = m_srcYIsDown ? srcY * sy : (target.srcHeight - srcY) * sy;
+   const float eB = m_srcYIsDown ? (srcY + srcH) * sy : (target.srcHeight - srcY - srcH) * sy;
+   const float px = srcX * sx, py = eA;
+   const float qx = (srcX + srcW) * sx, qy = eB;
 
    // Texture space is y down (row 0 at the top of the image), the source space is y up: texture v
    // increases towards the source quad bottom. The transform maps texture pixels to target pixels,
@@ -129,17 +137,18 @@ void Blitter::blitQuad(const Surface& target, const TextureBlock& tex, const flo
    if (rotation == 0.f)
    {
       ax = (qx - px) / texW;   ay = 0.f;
-      bx = 0.f;                 by = (py - qy) / texH;
-      ox = px - ax * texX;      oy = qy - by * texY;
+      bx = 0.f;                 by = (m_texIsFlippedV ? (qy - py) : (py - qy)) / texH;
+      ox = px - ax * texX;      oy = (m_texIsFlippedV ? py : qy) - by * texY;
    }
    else
    {
       // Pivot: (pivotX, pivotY) in texture space, mapped to target pixels through the unrotated quad
       const float pivotPx = (srcX + (srcW * (pivotX - texX)) / (texW != 0.f ? texW : 1.f)) * sx;
-      const float pivotPy = (target.srcHeight - srcY - (srcH * (pivotY - texY)) / (texH != 0.f ? texH : 1.f)) * sy;
+      const float pivotPy = (m_srcYIsDown ? srcY + (srcH * (pivotY - texY)) / (texH != 0.f ? texH : 1.f)
+                                         : target.srcHeight - srcY - (srcH * (pivotY - texY)) / (texH != 0.f ? texH : 1.f)) * sy;
       const float r = rotation * static_cast<float>(M_PI / 180.0), cs = std::cos(r), sn = std::sin(r);
       const float vx1 = (qx - px) / texW, vy1 = 0.f;
-      const float vx2 = 0.f, vy2 = (py - qy) / texH;
+      const float vx2 = 0.f, vy2 = (m_texIsFlippedV ? (qy - py) : (py - qy)) / texH;
       ax = cs * vx1 - sn * vy1;   ay = sn * vx1 + cs * vy1;
       bx = cs * vx2 - sn * vy2;   by = sn * vx2 + cs * vy2;
       ox = pivotPx - ax * texX - bx * texY;

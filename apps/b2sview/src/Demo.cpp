@@ -21,11 +21,14 @@ namespace
    };
    DemoState s_demo;
 
+   int s_lampForce = -1; // B2SVIEW_LAMPS=0/1: force every lamp write to this value (probing)
+
    void SetLamp(ServerBridge& server, const int id, const bool on)
    {
+      const bool wanted = s_lampForce >= 0 ? (s_lampForce == 1) : on;
       if (s_demo.lampState.size() <= static_cast<size_t>(id))
          s_demo.lampState.resize(static_cast<size_t>(id) + 1, -1);
-      const int value = on ? 1 : 0;
+      const int value = wanted ? 1 : 0;
       if (s_demo.lampState[id] == value)
          return;
       s_demo.lampState[id] = value;
@@ -38,6 +41,17 @@ void DemoUpdate(Host& host, const float dt)
    ServerBridge& server = host.GetServer();
    if (!server.HasObject())
       return;
+   static bool envRead = false;
+   if (!envRead)
+   {
+      envRead = true;
+      if (const char* e = getenv("B2SVIEW_LAMPS"); e != nullptr)
+         s_lampForce = (e[0] == '1') ? 1 : 0;
+      if (const char* e = getenv("B2SVIEW_DEMO_DUAL"); e != nullptr)
+         server.Call("B2SActivateDualMode", atoi(e)); // 0 = off, 1 = dark, 2 = lit
+      else if (getenv("B2SVIEW_DEMO_DUAL_NAMES") != nullptr)
+         server.Call("B2SActivateDualModeByName", "Lit");
+   }
 
    s_demo.time += dt;
    const float t = s_demo.time;

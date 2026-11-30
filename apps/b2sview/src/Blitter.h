@@ -26,6 +26,9 @@ namespace B2SView
 class Blitter final
 {
 public:
+   Blitter() { InitFromEnv(); }
+   void InitFromEnv();
+
    // Framebuffer: RGBA8 bytes in R,G,B,A order, top left origin, tightly packed
    void Resize(int width, int height);
    int GetWidth() const { return m_width; }
@@ -75,6 +78,8 @@ private:
 
    int m_width = 0, m_height = 0;
    std::vector<uint8_t> m_frame;
+   bool m_srcYIsDown = false; // source space y axis direction (probed through the environment)
+   bool m_texIsFlippedV = false; // textures stored vertically flipped (engine upload convention)
 };
 
 }
