@@ -469,7 +469,7 @@ void BlueprintPane::RenderPane(const AreaRect& rect, const int leafId)
       ImGui::SetCursorPosX(rightX);
    if (IconButtonInk(ICON_LC_STICKY_NOTE, "##ViewOptions")) // View options popover (shared with the win32 editor view)
       ImGui::OpenPopup("Overlay Popup");
-   if (ImGui::BeginPopup("Overlay Popup"))
+   if (const MenuPopupPadding menuPad; ImGui::BeginPopup("Overlay Popup"))
    {
       ImGui::TextUnformatted("Blueprint options:");
       ImGui::Separator();
@@ -508,7 +508,7 @@ void BlueprintPane::RenderPane(const AreaRect& rect, const int leafId)
       ImGui::OpenPopup("Add Part");
    }
    ImGui::SetNextWindowPos(editor.m_addPartPopupPos, ImGuiCond_Appearing);
-   if (ImGui::BeginPopup("Add Part"))
+   if (const MenuPopupPadding menuPad; ImGui::BeginPopup("Add Part"))
    {
       editor.RenderAddPartPicker();
       ImGui::EndPopup();
@@ -554,6 +554,8 @@ void BlueprintPane::RenderPane(const AreaRect& rect, const int leafId)
       ImGui::SetNextWindowSize(ImVec2(max(1.f, m_imageRect.x1 - overlayPos.x), max(1.f, m_imageRect.y1 - overlayPos.y)));
       ImGui::SetNextWindowPos(overlayPos);
       ImGui::Begin("text overlay", nullptr, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav);
+      if (editor.m_table->IsLocked())
+         ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), ICON_LC_LOCK " Table locked: editing is disabled");
       ImGui::Text("Blueprint (x%.1f)", m_zoom);
       if (m_hovered)
       {
@@ -842,6 +844,7 @@ void BlueprintPane::RenderUI(ImDrawList* const overlayDrawList)
                m_boxSelectActive = true;
          }
       }
+      CircleWallOp::Drag(editor, Unproject(ImGui::GetMousePos())); // Radius of a round wall being placed
 
       // In-progress drags: move selection, drag point/center, box select
       if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
@@ -856,6 +859,8 @@ void BlueprintPane::RenderUI(ImDrawList* const overlayDrawList)
                {
                   m_moveDragPending = false;
                   m_moveDragActive = true;
+                  // Locked parts in the selection stay put during the drag: say so instead of silently ignoring them
+                  editor.NotifyLockedParts((int)std::ranges::count_if(editor.m_multiSel, [](const std::shared_ptr<EditorUIPart>& part) { return part->GetEditable()->IsUILocked(); }));
                   editor.m_undo.BeginUndo();
                   for (const auto& part : editor.m_multiSel)
                      editor.m_undo.MarkForUndo(part->GetEditable());
@@ -1082,7 +1087,7 @@ void BlueprintPane::RenderUI(ImDrawList* const overlayDrawList)
       }
       else if (ImGui::IsKeyPressed(ImGuiKey_A) && io.KeyShift && !io.KeyCtrl && !io.KeyAlt)
       {
-         if (editor.m_pointEditPart && !editor.m_pointEditCenter && !io.WantCaptureMouse)
+         if (editor.m_pointEditPart && !editor.m_pointEditCenter && m_hovered) // Over the canvas (WantCaptureMouse is always set over the pane window)
             editor.AddPointOnNearestSegment();
          else if (!editor.m_pointEditPart && !editor.IsInspectMode() && !editor.m_table->IsLocked())
             editor.RequestAddPartPopup(ImGui::GetMousePos());
@@ -1142,7 +1147,9 @@ void BlueprintPane::RenderUI(ImDrawList* const overlayDrawList)
 
 void BlueprintPane::AppendStatusHints(vector<StatusHint>& hints) const
 {
-   if (m_moveDragActive)
+   if (CircleWallOp::IsDragging())
+      hints = { { "Drag", "Set Radius" }, { "Release " ICON_LC_MOUSE_LEFT, "Confirm" } };
+   else if (m_moveDragActive)
       hints = { { "Drag", "Move" }, { "Release " ICON_LC_MOUSE_LEFT, "Confirm" } };
    else if (m_pointDragActive)
       hints = { { "Drag", "Move Point" }, { "Release " ICON_LC_MOUSE_LEFT, "Confirm" } };
@@ -1159,7 +1166,11 @@ void BlueprintPane::AppendStatusHints(vector<StatusHint>& hints) const
       if (m_editor.m_pointEditCenter)
          hints = { { ICON_LC_MOUSE_LEFT, "Select Center" }, { "Shift+" ICON_LC_MOUSE_LEFT, "Toggle" }, { "G", "Move" }, { "Tab", "Exit" } };
       else
-         hints = { { ICON_LC_MOUSE_LEFT, "Select Point" }, { "Shift+" ICON_LC_MOUSE_LEFT, "Toggle" }, { "G", "Move" }, { "Shift+A", "Add Point" }, { "Del", "Delete" }, { "Tab", "Exit" } };
+      {
+         hints = { { ICON_LC_MOUSE_LEFT, "Select Point" }, { "Shift+" ICON_LC_MOUSE_LEFT, "Toggle" }, { "G", "Move" }, { "Shift+A", "Add Point" }, { "Del", "Delete" } };
+         CurveEditOp::AppendStatusHints(m_editor, hints); // Curve tools (bevel,...) when usable on the selection
+         hints.push_back({ "Tab", "Exit" });
+      }
    }
    else
    {

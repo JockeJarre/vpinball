@@ -105,9 +105,19 @@ void Gate::SetDefaultPhysics(const bool fromMouseClick)
 {
    LinkProp(m_d.m_elasticity, Elasticity);
    LinkProp(m_d.m_friction, Friction);
-   LinkProp(m_d.m_damping, AntiFriction);
    LinkProp(m_d.m_scatter, Scatter);
-   LinkProp(m_d.m_gravityfactor, GravityFactor);
+   if (fromMouseClick)
+   {
+      LinkProp(m_d.m_damping, AntiFriction);
+      LinkProp(m_d.m_gravityfactor, GravityFactor);
+   }
+   else
+   {
+      // Loading: the values of the fields an older file lacks, not the defaults of new gates (which swing as a real
+      // gate, period ~0.35 s): these tables keep loading as before
+      m_d.m_damping = 0.985f;
+      m_d.m_gravityfactor = 0.25f;
+   }
 }
 #undef LinkProp
 
@@ -125,6 +135,7 @@ void Gate::WriteRegDefaults()
    LinkProp(m_d.m_szSurface, Surface);
    LinkProp(m_d.m_twoWay, TwoWay);
    LinkProp(m_d.m_type, GateType);
+   LinkProp(m_d.m_elasticity, Elasticity);
    LinkProp(m_d.m_friction, Friction);
    LinkProp(m_d.m_damping, AntiFriction);
    LinkProp(m_d.m_scatter, Scatter);
@@ -154,6 +165,7 @@ void Gate::SetOpenAngle(const float angle)
          m_phitgate->m_gateMover.m_angleMax = newVal; // then set new maximum
       else
          m_phitgate->m_gateMover.m_angleMin = newVal; // else set new min
+      m_phitgate->m_gateMover.UpdateZoneExtents();
    }
    else
       m_d.m_angleMax = newVal;
@@ -176,6 +188,7 @@ void Gate::SetCloseAngle(const float angle)
          m_phitgate->m_gateMover.m_angleMin = newVal; // then set new minumum
       else
          m_phitgate->m_gateMover.m_angleMax = newVal; // else set new max
+      m_phitgate->m_gateMover.UpdateZoneExtents();
    }
    else
       m_d.m_angleMin = newVal;
@@ -188,7 +201,7 @@ void Gate::SetCloseAngle(const float angle)
 
 void Gate::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
    if (isUI)
@@ -202,15 +215,17 @@ void Gate::PhysicSetup(PhysicsEngine* physics, const bool isUI)
       const Vertex2D normal(-tangent.y, tangent.x);
       const float halfLength = m_d.m_length * 0.55f; // extend a bit over the axis ends to include the brackets
       const float halfWidth = m_d.m_length * 0.1f;
+      // The UI quadtree is a single quadtree in the playfield space: the UI collider bakes the part's reference space transform
+      const Matrix3D uiSpace = m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform;
       Vertex3Ds *const rgv3D = new Vertex3Ds[4]; // CCW winding for upward facing normal
       for (int i = 0; i < 4; i++)
       {
          const Vertex2D p = m_d.m_vCenter + tangent * ((i >= 2) ? halfLength : -halfLength) + normal * ((i == 1 || i == 2) ? halfWidth : -halfWidth);
-         rgv3D[i] = Vertex3Ds(p.x, p.y, height + m_d.m_height);
+         rgv3D[i] = uiSpace * Vertex3Ds(p.x, p.y, height + m_d.m_height);
       }
       Hit3DPoly *const ph3dpoly = new Hit3DPoly(this, rgv3D, 4);
       ph3dpoly->m_ObjType = eGate;
-      physics->AddCollider(ph3dpoly, isUI);
+      AddHitObject(physics, ph3dpoly, isUI);
    }
    else
    {
@@ -228,43 +243,129 @@ void Gate::PhysicSetup(PhysicsEngine* physics, const bool isUI)
       const float radangle = ANGTORAD(m_d.m_rotation);
       const Vertex2D tangent(cosf(radangle), sinf(radangle));
 
-      const Vertex2D rgv[2] = { // oversize by the ball's radius to prevent the ball from clipping through
-         m_d.m_vCenter + (halflength + (float)PHYS_SKIN) * tangent, m_d.m_vCenter - (halflength + (float)PHYS_SKIN) * tangent
-      };
+      // The 10.9 physics profile uses a custom precise ball-to-wire/plate model for the wire/plate animation
+      const bool profile109 = physics->GetPhysicProfile() == PhysicProfile::V10_9;
 
-      if (!m_d.m_twoWay)
-      {
-          m_plineseg = new LineSeg(this, rgv[0], rgv[1], height, height + (float)(2.0 * PHYS_SKIN)); //!! = ball diameter
-          m_plineseg->m_elasticity = m_d.m_elasticity;
-          m_plineseg->SetFriction(m_d.m_friction);
-          m_plineseg->m_scatter = ANGTORAD(m_d.m_scatter);
-          physics->AddCollider(m_plineseg, isUI);
-      }
-
-      m_phitgate = new HitGate(this, height);
+      m_phitgate = new HitGate(this, height, physics->GetPhysicProfile());
       m_phitgate->m_twoWay = m_d.m_twoWay;
       m_phitgate->m_obj = (IFireEvents *)this;
       m_phitgate->m_fe = true;
       m_phitgate->m_enabled = m_d.m_collidable;
-      physics->AddCollider(m_phitgate, isUI);
+      AddHitObject(physics, m_phitgate, isUI);
+
+      // V10_9: also for two-way gates, Gate.TwoWay can change at runtime (the mover enables it for one-way gates only)
+      if (!m_d.m_twoWay || profile109)
+      {
+         Vertex2D rgv[2];
+         float zlow = height, zhigh = height + (float)(2.0 * PHYS_SKIN); //!! = ball diameter
+         if (profile109)
+         {
+            // The blocked side is a one-sided rigid segment standing for the
+            // wire/plate resting on its stop: shifted by the rest tip offset when
+            // the min angle is not 0, sized from the colliding wire span. The
+            // mover enables it only while the wire is near its min angle.
+            const SwingLamina &lm = m_phitgate->m_gateMover.m_lamina;
+            const Vertex2D normal(-tangent.y, tangent.x);
+            const Vertex2D c = m_d.m_vCenter - normal * (lm.m_alongMax * sinf(m_d.m_angleMin));
+            // The hit test accepts the ball radius past the ends (m_ballRadiusEndTolerance), to prevent clipping through
+            rgv[0] = c + lm.m_halfSpan * tangent;
+            rgv[1] = c - lm.m_halfSpan * tangent;
+            // Height range of the resting wire/plate, reached with the actual ball radius (m_ballRadiusHeightTolerance):
+            // balls pass below a high mounted gate
+            zlow = lm.m_pivotZ - lm.m_alongMax * cosf(m_d.m_angleMin) - lm.m_halfThick;
+            zhigh = lm.m_pivotZ + lm.m_halfThick;
+         }
+         else
+         {
+            rgv[0] = m_d.m_vCenter + (halflength + (float)PHYS_SKIN) * tangent; // oversize by the ball's radius to prevent the ball from clipping through
+            rgv[1] = m_d.m_vCenter - (halflength + (float)PHYS_SKIN) * tangent;
+         }
+         m_plineseg = new LineSeg(this, rgv[0], rgv[1], zlow, zhigh);
+         m_plineseg->m_ballRadiusEndTolerance = profile109;
+         m_plineseg->m_ballRadiusHeightTolerance = profile109;
+         if (profile109)
+            m_plineseg->m_enabled = m_d.m_collidable && !m_d.m_twoWay;
+         m_plineseg->m_elasticity = m_d.m_elasticity;
+         m_plineseg->SetFriction(m_d.m_friction);
+         m_plineseg->m_scatter = ANGTORAD(m_d.m_scatter);
+         if (profile109)
+            m_phitgate->m_pblockseg = m_plineseg;
+         AddHitObject(physics, m_plineseg, isUI);
+      }
 
       if (m_d.m_showBracket)
       {
-          HitCircle *phitcircle;
-          phitcircle = new HitCircle(this, m_d.m_vCenter + halflength * tangent, 0.01f, height, height + h);
-          physics->AddCollider(phitcircle, isUI);
+         if (profile109)
+         {
+            if (m_d.m_visible) // invisible gates (often used as one-way logic) have no visible bracket
+               AddBracketColliders(physics, height);
+         }
+         else
+         {
+            HitCircle *phitcircle;
+            phitcircle = new HitCircle(this, m_d.m_vCenter + halflength * tangent, 0.01f, height, height + h);
+            AddHitObject(physics, phitcircle, isUI);
 
-          phitcircle = new HitCircle(this, m_d.m_vCenter - halflength * tangent, 0.01f, height, height + h);
-          physics->AddCollider(phitcircle, isUI);
+            phitcircle = new HitCircle(this, m_d.m_vCenter - halflength * tangent, 0.01f, height, height + h);
+            AddHitObject(physics, phitcircle, isUI);
+         }
       }
    }
 }
 
+// V10_9: the bracket side plates holding the axle (src/meshes/gateBracket*, scaled by the length): vertical plates across the
+// axis at 0.335..0.349 length on each side, from 0.069 length before (-normal) to 0.111 behind the axis, from 0.050 length below
+// to 0.088 above the axle. Each plate is its two faces, edges and corners (a ball passing below usually touches it with its upper
+// half). Not modeled: the feet bending outward to the mounting tabs, and the tabs. V10_8: a post on each axis end, from the
+// surface to the axle height
+void Gate::AddBracketColliders(PhysicsEngine* physics, const float height)
+{
+   const float L = m_d.m_length;
+   const float radangle = ANGTORAD(m_d.m_rotation);
+   const Vertex2D tangent(cosf(radangle), sinf(radangle));
+   const Vertex2D normal(-tangent.y, tangent.x);
+   const float axleZ = height + m_d.m_height;
+   const float s0 = -0.069f * L, s1 = 0.111f * L;
+   const float z0 = axleZ - kBracketBelowAxle * L, z1 = axleZ + kBracketAboveAxle * L;
+   const auto setup = [this, physics](HitObject *const ho)
+   {
+      ho->m_elasticity = m_d.m_elasticity;
+      ho->SetFriction(m_d.m_friction);
+      ho->m_scatter = ANGTORAD(m_d.m_scatter);
+      AddHitObject(physics, ho, false);
+   };
+   for (const float side : { -1.f, 1.f })
+      for (const float face : { 0.335f, 0.349f }) // inner and outer face, each with its edges and corners
+      {
+         const Vertex2D c = m_d.m_vCenter + tangent * (side * face * L);
+         const auto at = [&](const float sl, const float z) { const Vertex2D p = c + normal * sl; return Vertex3Ds(p.x, p.y, z); };
+         const Vertex3Ds q[4] = { at(s0, z0), at(s1, z0), at(s1, z1), at(s0, z1) };
+         const float faceDir = face < 0.34f ? -side : side; // the inner face looks toward the gate center
+         for (int t = 0; t < 2; ++t)
+         {
+            Vertex3Ds tri[3] = { q[0], q[1 + t], q[2 + t] };
+            const Vertex3Ds n = CrossProduct(tri[2] - tri[0], tri[1] - tri[0]); // HitTriangle normal
+            if ((n.x * tangent.x + n.y * tangent.y < 0.f) != (faceDir < 0.f))
+               std::swap(tri[1], tri[2]);
+            setup(new HitTriangle(this, tri, physics->GetPhysicProfile()));
+         }
+         for (int i = 0; i < 4; ++i)
+         {
+            setup(new HitPoint(this, q[i]));
+            if (i == 0 || i == 2) // bottom and top edges
+               setup(new HitLine3D(this, q[i], q[i + 1]));
+         }
+         setup(new HitLineZ(this, Vertex2D(q[0].x, q[0].y), z0, z1)); // front and back edges
+         setup(new HitLineZ(this, Vertex2D(q[1].x, q[1].y), z0, z1));
+      }
+}
+
 void Gate::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
+   ReleaseHitObjects(isUI);
    if (!isUI)
    {
-      // HitObjects are owned by the physics engine, just clear the reference
+      // HitObjects were deleted by ReleaseHitObjects, just clear the references
       m_phitgate = nullptr;
       m_plineseg = nullptr;
    }
@@ -627,7 +728,7 @@ STDMETHODIMP Gate::put_Open(VARIANT_BOOL newVal)
       if (m_phitgate->m_gateMover.m_open)
       {
          m_phitgate->m_enabled = false;
-         if (!m_d.m_twoWay)
+         if (m_plineseg)
             m_plineseg->m_enabled = false;
 
          if (m_phitgate->m_gateMover.m_angle < m_phitgate->m_gateMover.m_angleMax)
@@ -636,7 +737,7 @@ STDMETHODIMP Gate::put_Open(VARIANT_BOOL newVal)
       else
       {
          m_phitgate->m_enabled = m_d.m_collidable;
-         if (!m_d.m_twoWay)
+         if (m_plineseg)
             m_plineseg->m_enabled = m_d.m_collidable;
 
          if (m_phitgate->m_gateMover.m_angle > m_phitgate->m_gateMover.m_angleMin)
@@ -721,12 +822,13 @@ STDMETHODIMP Gate::put_Collidable(VARIANT_BOOL newVal)
    if (m_phitgate)
    {
       m_phitgate->m_enabled = VBTOb(newVal);
-      if (!m_d.m_twoWay)
-         m_plineseg->m_enabled = VBTOb(newVal);
+      if (m_plineseg)
+         m_plineseg->m_enabled = VBTOb(newVal) && !m_d.m_twoWay; // V10_9 also creates it for two-way gates (disabled)
       m_phitgate->m_gateMover.m_angleMax = m_d.m_angleMax;
       m_phitgate->m_gateMover.m_angleMin = m_d.m_angleMin;
 
       if (m_phitgate->m_enabled) m_phitgate->m_gateMover.m_angleMin = 0;
+      m_phitgate->m_gateMover.UpdateZoneExtents();
    }
    else
    {
@@ -751,7 +853,7 @@ STDMETHODIMP Gate::Move(int dir, float speed, float angle)
    m_phitgate->m_gateMover.m_forcedMove = true;
    m_phitgate->m_gateMover.m_open = true; // move always turns off natural swing
    m_phitgate->m_enabled = false;         // and collidable off
-   if (!m_d.m_twoWay)
+   if (m_plineseg)
       m_plineseg->m_enabled = false;
 
    if (speed <= 0.0f)
@@ -864,7 +966,15 @@ STDMETHODIMP Gate::get_TwoWay(VARIANT_BOOL *pVal)
 STDMETHODIMP Gate::put_TwoWay(VARIANT_BOOL newVal)
 {
    if (m_phitgate)
+   {
       m_phitgate->m_twoWay = VBTOb(newVal);
+      if (m_phitgate->GetPhysicProfile() == PhysicProfile::V10_9)
+      {
+         // V10_9: the wire/plate model, its limits and the one-way blocking segment follow it (V10_8: only the Hit event side)
+         m_d.m_twoWay = VBTOb(newVal);
+         m_phitgate->m_gateMover.UpdateZoneExtents();
+      }
+   }
    else
       m_d.m_twoWay = VBTOb(newVal);
 

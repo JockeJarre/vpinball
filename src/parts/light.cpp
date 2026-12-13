@@ -84,7 +84,8 @@ void Light::SetDefaults(const bool fromMouseClick)
    LinkProp(m_d.m_fadeSpeedUp, FadeSpeedUp);
    LinkProp(m_d.m_fadeSpeedDown, FadeSpeedDown);
    LinkProp(m_d.m_intensity, Intensity);
-   LinkProp(m_d.m_transmissionScale, TransmissionScale);
+   // Lights placed in the editor default to some transmission, while loaded lights that do not define it have none
+   m_d.m_transmissionScale = fromMouseClick ? g_settingsService.GetAppSettings().GetDefaultPropsLight_TransmissionScale() : 0.f;
    LinkProp(m_d.m_BulbLight, Bulb);
    LinkProp(m_d.m_imageMode, ImageMode);
    LinkProp(m_d.m_showBulbMesh, ShowBulbMesh);
@@ -96,6 +97,8 @@ void Light::SetDefaults(const bool fromMouseClick)
    LinkProp(m_d.m_reflectionEnabled, ReflectionEnabled);
    LinkProp(m_timerEnabled, TimerEnabled);
    LinkProp(m_timerInterval, TimerInterval);
+   // Bulbs: the glass of the bulb mesh (radius 0.44 at scale 1); other lights (inserts,...) define no size: a small one
+   m_d.m_lightRadius = GetDefaultLightRadius(m_d.m_BulbLight, m_d.m_meshRadius);
    m_duration = 0;
    m_finalLightState = 0.f;
    m_d.m_shape = ShapeCustom;
@@ -140,13 +143,17 @@ void Light::PhysicSetup(PhysicsEngine* physics, const bool isUI)
       // Backdrop lights are flat, in the 2D backdrop XY plane
       const float height = m_desktopBackdrop ? 0.f : m_ptable->GetSurfaceHeight(m_d.m_szSurface, m_d.m_vCenter.x, m_d.m_vCenter.y);
 
+      // The UI quadtree is a single quadtree in the playfield space: UI colliders bake the part's reference space transform
+      const Matrix3D uiSpace = m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform;
+
       switch (m_d.m_shape)
       {
       case ShapeCircle:
       default:
       {
-         Hit3DPoly *const pcircle = new Hit3DPoly(this, m_d.m_vCenter.x, m_d.m_vCenter.y, height, m_d.m_falloff, 32);
-         physics->AddCollider(pcircle, isUI);
+         const Vertex3Ds c = uiSpace * Vertex3Ds(m_d.m_vCenter.x, m_d.m_vCenter.y, height);
+         Hit3DPoly *const pcircle = new Hit3DPoly(this, c.x, c.y, c.z, m_d.m_falloff, 32);
+         AddHitObject(physics, pcircle, isUI);
          break;
       }
 
@@ -161,21 +168,17 @@ void Light::PhysicSetup(PhysicsEngine* physics, const bool isUI)
          Vertex3Ds *const rgv3d = new Vertex3Ds[cvertex];
 
          for (int i = 0; i < cvertex; i++)
-         {
-            rgv3d[i].x = vvertex[i].x;
-            rgv3d[i].y = vvertex[i].y;
-            rgv3d[i].z = height;
-         }
+            rgv3d[i] = uiSpace * Vertex3Ds(vvertex[i].x, vvertex[i].y, height);
 
          Hit3DPoly *const ph3dp = new Hit3DPoly(this, rgv3d, cvertex);
-         physics->AddCollider(ph3dp, isUI);
+         AddHitObject(physics, ph3dp, isUI);
          break;
       }
       }
    }
 }
 
-void Light::PhysicRelease(PhysicsEngine* physics, const bool isUI) { }
+void Light::PhysicRelease(PhysicsEngine *physics, const bool isUI) { ReleaseHitObjects(isUI); }
 
 float Light::GetDepth(const Vertex3Ds& viewDir) const
 {
@@ -684,6 +687,7 @@ void Light::Render(const unsigned int renderMask)
 
       Shader *const shader = m_d.m_BulbLight ? m_renderer->m_renderDevice->m_lightShader : m_renderer->m_renderDevice->m_basicShader;
       shader->SetLightData(center_range);
+      shader->SetFloat(ShaderUniform::lightRadius, GetLightRadius());
       shader->SetLightColor2FalloffPower(lightColor2_falloff_power);
       lightColor_intensity.w = m_currentIntensity;
       if (m_renderer->IsRenderPass(Renderer::LIGHT_BUFFER))
@@ -770,6 +774,7 @@ void Light::Save(IObjectWriter& writer, const bool saveForUndo)
    writer.WriteFloat(FID(BMSC), m_d.m_meshRadius);
    writer.WriteFloat(FID(BMVA), m_d.m_modulate_vs_add);
    writer.WriteFloat(FID(BHHI), m_d.m_bulbHaloHeight);
+   writer.WriteFloat(FID(LTRA), m_d.m_lightRadius);
    writer.WriteInt(FID(SHDW), m_d.m_shadows);
    writer.WriteInt(FID(FADE), m_d.m_fader);
    writer.WriteBool(FID(VSBL), m_d.m_visible);
@@ -802,8 +807,9 @@ void Light::Load(IObjectReader& reader)
    m_inPlayState = clampLightState(m_d.m_state);
 
    bool roundLight = false;
+   bool hasLightRadius = false;
    reader.AsObject(
-      [this, &roundLight](int tag, IObjectReader& reader)
+      [this, &roundLight, &hasLightRadius](int tag, IObjectReader &reader)
       {
          switch (tag)
          {
@@ -852,6 +858,10 @@ void Light::Load(IObjectReader& reader)
          case FID(BMSC): m_d.m_meshRadius = reader.AsFloat(); break;
          case FID(BMVA): m_d.m_modulate_vs_add = reader.AsFloat(); break;
          case FID(BHHI): m_d.m_bulbHaloHeight = reader.AsFloat(); break;
+         case FID(LTRA):
+            m_d.m_lightRadius = max(reader.AsFloat(), 0.f);
+            hasLightRadius = true;
+            break;
          case FID(SHDW): m_d.m_shadows = static_cast<ShadowMode>(reader.AsInt()); break;
          case FID(FADE): m_d.m_fader = static_cast<Fader>(reader.AsInt()); break;
          case FID(VSBL): m_d.m_visible = reader.AsBool(); break;
@@ -860,6 +870,10 @@ void Light::Load(IObjectReader& reader)
          }
          return true;
       });
+   // Tables predating the authored light radius: the value their ball reflections used. Their raytraced ball shadows used a fixed
+   // radius of 5 instead, so these change (physically consistent: one emitter radius for both)
+   if (!hasLightRadius)
+      m_d.m_lightRadius = GetDefaultLightRadius(m_d.m_BulbLight, m_d.m_meshRadius);
    // workaround for the old round light object after loading m_roundLight is true if an pre-VPX table was loaded init the round light to the new custom one
    if (roundLight)
       InitShape();
@@ -1230,9 +1244,17 @@ STDMETHODIMP Light::get_Bulb(VARIANT_BOOL *pVal)
    return S_OK;
 }
 
+void Light::SetBulb(const bool bulb, const float meshRadius)
+{
+   if (m_d.m_lightRadius == GetDefaultLightRadius(m_d.m_BulbLight, m_d.m_meshRadius))
+      m_d.m_lightRadius = GetDefaultLightRadius(bulb, meshRadius);
+   m_d.m_BulbLight = bulb;
+   m_d.m_meshRadius = meshRadius;
+}
+
 STDMETHODIMP Light::put_Bulb(VARIANT_BOOL newVal)
 {
-   m_d.m_BulbLight = VBTOb(newVal);
+   SetBulb(VBTOb(newVal), m_d.m_meshRadius);
    return S_OK;
 }
 
@@ -1316,7 +1338,7 @@ STDMETHODIMP Light::get_ScaleBulbMesh(float *pVal)
 
 STDMETHODIMP Light::put_ScaleBulbMesh(float newVal)
 {
-   m_d.m_meshRadius = newVal;
+   SetBulb(m_d.m_BulbLight, newVal);
    return S_OK;
 }
 

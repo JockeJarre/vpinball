@@ -4,6 +4,7 @@
 #include "renderer/Renderer.h"
 
 #include "math/matrix.h"
+#include "math/math.h"
 #include "parts/Collection.h"
 #include "utils/denormals.h"
 
@@ -33,9 +34,13 @@
 #include "RenderDevice.h"
 #include "RenderCommand.h"
 #include "Shader.h"
+#include "ThreadPool.h"
 #include "VRDevice.h"
 #include "renderer/AreaTex.h"
 #include "renderer/SearchTex.h"
+#include "utils/color.h"
+#include "miniz/miniz.h"
+#include <fstream>
 
 #if defined(ENABLE_BGFX)
 #if defined(__STANDALONE__) && !defined(_MSC_VER) // wine's headers (non MSVC standalone builds) define _WIN64 on any 64 bit target
@@ -127,21 +132,380 @@ void RenderDevice::tBGFXCallback::screenShot(
    m_rd.OnScreenshotCaptured(_filePath, _width, _height, _pitch, _format, _data, _size, _yflip);
 }
 
-void RenderDevice::OnScreenshotCaptured(const char* _filePath, uint32_t _width, uint32_t _height, uint32_t _pitch, bgfx::TextureFormat::Enum _format, const void* _data, uint32_t _size, bool _yflip)
+// Converts a RGB10A2 backbuffer capture to 8 bit sRGBA. The packing is the same for DXGI R10G10B10A2_UNORM and Vulkan
+// A2B10G10R10_UNORM_PACK32: R in bits 0-9, G in bits 10-19, B in bits 20-29, A in bits 30-31.
+// - sRGB swapchain: the data is already sRGB encoded, it is only requantized to 8 bits
+// - HDR10 swapchain: PQ (SMPTE ST.2084) BT.2020 is decoded to linear, converted to Rec.709, scaled so that the display SDR white
+//   level maps to 1.0, then sRGB encoded. Highlights above the SDR white level are clipped as a 8 bit sRGB file can not store them.
+static void ConvertRGB10A2ToSRGBA8(uint8_t* const dst, const uint8_t* const src, const uint32_t width, const uint32_t height, const uint32_t pitch, const bool pq, const float sdrWhiteNits)
 {
-   // Note that BGFX has a few bugs regarding screenshots:
-   // - DX11 applies an image swizzle to BGRA (like the doc state) but not accounting for the real backbuffer format, hence failing on anything but a RGBA backbuffer (for example HDR)
-   // - DX12 does not implement the framebuffer selection and always captures from the base swapchain and returns data on the swapchain format
-   // - Metal implements per-window framebuffer selection and returns data on the (per-window) swapchain format
-   // - OpenGL & Vulkan seems to be ok (always returning 4 byte BGRA, eventually after conversion if backbuffer format is not BGRA)
-   std::function<void(bool)> callback;
-   bool fireCallback = false;
-   bool callbackSuccess = false;
+   // PQ EOTF lookup for the 1024 possible code values, output normalized so that 1.0 is SDR white
+   std::array<float, 1024> pqToLinear;
+   if (pq)
    {
-      // The screenshot state is concurrently written by the logic thread in CaptureScreenshot
-      std::lock_guard lock(m_screenshotMutex);
+      constexpr double m1 = (2610. / 4096.) / 4.;
+      constexpr double m2 = (2523. / 4096.) * 128.;
+      constexpr double c1 = 3424. / 4096.;
+      constexpr double c2 = (2413. / 4096.) * 32.;
+      constexpr double c3 = (2392. / 4096.) * 32.;
+      const double nitsScale = 10000. / static_cast<double>(max(sdrWhiteNits, 1.f));
+      for (int i = 0; i < 1024; i++)
+      {
+         const double ep = pow(static_cast<double>(i) / 1023., 1. / m2);
+         const double y = pow(max(ep - c1, 0.) / (c2 - c3 * ep), 1. / m1); // Linear, 1.0 is 10000 nits
+         pqToLinear[i] = static_cast<float>(y * nitsScale);
+      }
+   }
+   for (uint32_t y = 0; y < height; y++)
+   {
+      const uint32_t* const srcRow = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(y) * pitch);
+      uint8_t* dstPixel = dst + static_cast<size_t>(y) * width * 4;
+      for (uint32_t x = 0; x < width; x++, dstPixel += 4)
+      {
+         const uint32_t v = srcRow[x];
+         const uint32_t r10 = v & 0x3FFu, g10 = (v >> 10) & 0x3FFu, b10 = (v >> 20) & 0x3FFu;
+         if (pq)
+         {
+            const float r2020 = pqToLinear[r10], g2020 = pqToLinear[g10], b2020 = pqToLinear[b10];
+            // Linear BT.2020 to linear Rec.709 (inverse of the matrix used in fs_pp_tonemap.sc), negative values are out of Rec.709 gamut and clipped
+            const float r = 1.6605f * r2020 - 0.5876f * g2020 - 0.0728f * b2020;
+            const float g = -0.1246f * r2020 + 1.1329f * g2020 - 0.0083f * b2020;
+            const float b = -0.0182f * r2020 - 0.1006f * g2020 + 1.1187f * b2020;
+            dstPixel[0] = static_cast<uint8_t>(clamp(sRGB(clamp(r, 0.f, 1.f)) * 255.f + 0.5f, 0.f, 255.f));
+            dstPixel[1] = static_cast<uint8_t>(clamp(sRGB(clamp(g, 0.f, 1.f)) * 255.f + 0.5f, 0.f, 255.f));
+            dstPixel[2] = static_cast<uint8_t>(clamp(sRGB(clamp(b, 0.f, 1.f)) * 255.f + 0.5f, 0.f, 255.f));
+         }
+         else
+         {
+            dstPixel[0] = static_cast<uint8_t>((r10 * 255u + 511u) / 1023u);
+            dstPixel[1] = static_cast<uint8_t>((g10 * 255u + 511u) / 1023u);
+            dstPixel[2] = static_cast<uint8_t>((b10 * 255u + 511u) / 1023u);
+         }
+         dstPixel[3] = 255;
+      }
+   }
+}
 
-      const std::filesystem::path path = PathFromUTF8(_filePath); // Screenshot requests pass the file name as UTF-8
+// Converts a scRGB RGBA16F backbuffer capture (linear Rec.709, 1.0 is 80 nits) to 8 bit sRGBA: scaled so that the display SDR white level
+// maps to 1.0, then sRGB encoded. Highlights above the SDR white level, and colors outside of the Rec.709 gamut (negative values), are clipped
+static void ConvertScRGBToSRGBA8(uint8_t* const dst, const uint8_t* const src, const uint32_t width, const uint32_t height, const uint32_t pitch, const float sdrWhiteNits)
+{
+   const float scale = 80.f / max(sdrWhiteNits, 1.f);
+   for (uint32_t y = 0; y < height; y++)
+   {
+      const uint16_t* const __restrict srcRow = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(y) * pitch);
+      uint8_t* __restrict dstPixel = dst + static_cast<size_t>(y) * width * 4;
+      for (uint32_t x = 0; x < width; x++, dstPixel += 4)
+      {
+         for (int c = 0; c < 3; c++)
+         {
+            const float v = half2float(srcRow[x * 4 + c]) * scale;
+            dstPixel[c] = static_cast<uint8_t>(clamp(sRGB(clamp(v, 0.f, 1.f)) * 255.f + 0.5f, 0.f, 255.f));
+         }
+         dstPixel[3] = 255;
+      }
+   }
+}
+
+// Encodes linear Rec.709 values (1.0 is 10000 nits) to 16 bit HDR10 (PQ BT.2020) samples, with the same steps as LinearSRGBToPQBT2020 (common.sh)
+static void LinearRec709ToPQ16(const float r, const float g, const float b, uint16_t* const out)
+{
+   constexpr float m1 = (float)((2610. / 4096.) / 4.);
+   constexpr float m2 = (float)((2523. / 4096.) * 128.);
+   constexpr float c1 = (float)( 3424. / 4096.);
+   constexpr float c2 = (float)((2413. / 4096.) * 32.);
+   constexpr float c3 = (float)((2392. / 4096.) * 32.);
+   const float rgb2020[3] = { //
+      0.6274f * r + 0.3293f * g + 0.0433f * b, //
+      0.0691f * r + 0.9195f * g + 0.0113f * b, //
+      0.0164f * r + 0.0880f * g + 0.8956f * b };
+   for (int c = 0; c < 3; c++)
+   {
+      const float cp = powf(clamp(rgb2020[c], 0.f, 1.f), m1);
+      const float pq = powf((c1 + c2 * cp) / (1.f + c3 * cp), m2);
+      out[c] = static_cast<uint16_t>(clamp(pq * 65535.f + 0.5f, 0.f, 65535.f));
+   }
+}
+
+// Saves a HDR capture as a lossless 16 bit RGB PNG, tagged as HDR10 by a cICP chunk (PNG Third Edition: colour primaries
+// 9 = BT.2020, transfer function 16 = SMPTE ST.2084 PQ, matrix 0 = RGB, full range). readRow fills the 16 bit PQ BT.2020 RGB
+// samples of a row (width * 3 values, top to bottom), and a sBIT chunk records the significant bits of these samples.
+// Viewers that do not support cICP display the PQ values as if they were sRGB, which looks washed out.
+static bool SaveHDR10PNG(const std::filesystem::path& filepath, const uint32_t width, const uint32_t height, const uint8_t significantBits, const std::function<void(uint32_t y, uint16_t* rgb)>& readRow)
+{
+   // Raw scanlines: filter type byte (0 = none) followed by 16 bit big endian RGB samples
+   const size_t rowSize = 1 + static_cast<size_t>(width) * 6;
+   vector<uint8_t> raw(rowSize * height);
+   vector<uint16_t> row(static_cast<size_t>(width) * 3);
+   for (uint32_t y = 0; y < height; y++)
+   {
+      readRow(y, row.data());
+      uint8_t* dst = raw.data() + static_cast<size_t>(y) * rowSize;
+      *dst++ = 0;
+      for (const uint16_t c16 : row)
+      {
+         *dst++ = static_cast<uint8_t>(c16 >> 8);
+         *dst++ = static_cast<uint8_t>(c16 & 0xFFu);
+      }
+   }
+
+   mz_ulong compressedSize = mz_compressBound(static_cast<mz_ulong>(raw.size()));
+   vector<uint8_t> compressed(compressedSize);
+   if (mz_compress2(compressed.data(), &compressedSize, raw.data(), static_cast<mz_ulong>(raw.size()), MZ_DEFAULT_COMPRESSION) != MZ_OK)
+      return false;
+
+   vector<uint8_t> png;
+   png.reserve(compressedSize + 128);
+   static constexpr uint8_t signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+   png.insert(png.end(), std::begin(signature), std::end(signature));
+   const auto appendU32 = [&png](const uint32_t v)
+   {
+      png.push_back(static_cast<uint8_t>(v >> 24));
+      png.push_back(static_cast<uint8_t>(v >> 16));
+      png.push_back(static_cast<uint8_t>(v >> 8));
+      png.push_back(static_cast<uint8_t>(v));
+   };
+   const auto appendChunk = [&png, &appendU32](const char (&type)[5], const uint8_t* const data, const size_t size)
+   {
+      appendU32(static_cast<uint32_t>(size));
+      const size_t typePos = png.size();
+      png.insert(png.end(), type, type + 4);
+      if (size > 0)
+         png.insert(png.end(), data, data + size);
+      appendU32(static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, png.data() + typePos, 4 + size))); // CRC covers the chunk type and data
+   };
+   const uint8_t ihdr[13] = {
+      static_cast<uint8_t>(width >> 24), static_cast<uint8_t>(width >> 16), static_cast<uint8_t>(width >> 8), static_cast<uint8_t>(width), //
+      static_cast<uint8_t>(height >> 24), static_cast<uint8_t>(height >> 16), static_cast<uint8_t>(height >> 8), static_cast<uint8_t>(height), //
+      16, // Bit depth
+      2, // Color type: RGB
+      0, 0, 0 // Compression, filter and interlace methods
+   };
+   appendChunk("IHDR", ihdr, sizeof(ihdr));
+   const uint8_t cicp[4] = { 9, 16, 0, 1 }; // BT.2020 primaries, SMPTE ST.2084 (PQ) transfer, RGB (identity matrix), full range
+   appendChunk("cICP", cicp, sizeof(cicp));
+   const uint8_t sbit[3] = { significantBits, significantBits, significantBits }; // Significant bits per channel
+   appendChunk("sBIT", sbit, sizeof(sbit));
+   appendChunk("IDAT", compressed.data(), compressedSize);
+   appendChunk("IEND", nullptr, 0);
+
+   bool success = false;
+   try
+   {
+      if (filepath.has_parent_path())
+         std::filesystem::create_directories(filepath.parent_path());
+      if (std::ofstream file(filepath, std::ios::binary | std::ios::trunc); file)
+      {
+         file.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+         success = file.good();
+      }
+   }
+   catch (const std::filesystem::filesystem_error& e)
+   {
+      PLOGE << "Failed to save file " << PathToUTF8(filepath) << ": " << e.what();
+   }
+   if (!success)
+   {
+      std::error_code ec;
+      std::filesystem::remove(filepath, ec);
+   }
+   return success;
+}
+
+bool RenderDevice::ProcessScreenshotJob(const ScreenshotProcessJob& job) const
+{
+   const uint32_t _width = job.width;
+   const uint32_t _height = job.height;
+   const uint32_t _pitch = job.pitch;
+   const bgfx::TextureFormat::Enum _format = job.format;
+   const void* const _data = job.data != nullptr ? job.data->data() : nullptr;
+   const bool _yflip = job.yflip;
+   const std::filesystem::path path = job.filename;
+   if (_data == nullptr)
+      return false;
+   bool success = false;
+   bool hdrSaved = false; // Set when the capture was already written to disk as HDR, bypassing the 8 bit texture
+   if (auto tex = BaseTexture::Create(_width, _height, BaseTexture::SRGBA); tex)
+   {
+      switch (_format)
+      {
+      case bgfx::TextureFormat::RGBA8:
+         if (_pitch == _width * 4)
+            memcpy(tex->data(), _data, static_cast<size_t>(_height) * _pitch);
+         else
+         {
+            for (unsigned int i = 0; i < _height; i++)
+               bx::memCopy(static_cast<uint8_t*>(tex->data()) + i * (_width * 4), static_cast<const uint8_t*>(_data) + i * _pitch, _width * 4);
+         }
+         success = true;
+         break;
+
+      case bgfx::TextureFormat::BGRA8:
+         if (_pitch == _width * 4)
+            copy_bgra_rgba<false>(static_cast<uint32_t*>(tex->data()), static_cast<const uint32_t*>(_data), (size_t)_width * _height);
+         else
+         {
+            for (unsigned int i = 0; i < _height; i++)
+            {
+               const uint32_t* src = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(_data) + i * _pitch);
+               uint32_t* dst = static_cast<uint32_t*>(tex->data()) + i * _width;
+               copy_bgra_rgba<false>(dst, src, _width);
+            }
+         }
+         success = true;
+         break;
+
+      case bgfx::TextureFormat::RGB10A2:
+      {
+         // HDR10 swapchains saved as PNG are exported as HDR (see SaveHDR10PNG), other file formats get a SDR conversion. RGB10A2 can also
+         // be a 10 bit sRGB swapchain (ancillary window sharing the playfield HDR display, see AddWindow), always saved as SDR.
+         const bool pq = job.colorSpace == VPX::BackBufferColorSpace::HDR10_PQ;
+         if (pq && lowerCase(PathToUTF8(path.extension())) == ".png")
+         {
+            const uint8_t* const src = static_cast<const uint8_t*>(_data);
+            success = SaveHDR10PNG(path, _width, _height, 10,
+               [src, _height, _pitch, _yflip, _width](uint32_t y, uint16_t* __restrict rgb)
+               {
+                  const uint32_t* const __restrict srcRow = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(_yflip ? _height - 1 - y : y) * _pitch);
+                  for (uint32_t x = 0; x < _width; x++)
+                  {
+                     const uint32_t v = srcRow[x]; // R in bits 0-9, G in bits 10-19, B in bits 20-29 (see ConvertRGB10A2ToSRGBA8)
+                     for (int c = 0; c < 3; c++)
+                     {
+                        const uint32_t c10 = (v >> (10 * c)) & 0x3FFu;
+                        *rgb++ = static_cast<uint16_t>((c10 << 6) | (c10 >> 4)); // The 10 bit PQ values are stored unchanged, exactly widened to 16 bits (0 -> 0, 1023 -> 65535)
+                     }
+                  }
+               });
+            if (!success)
+            {
+               PLOGE << "Failed to save HDR screenshot " << PathToUTF8(path);
+            }
+            hdrSaved = true;
+            break;
+         }
+         if (pq)
+         {
+            PLOGI << "Screenshot " << PathToUTF8(path) << " is converted to SDR as its file format can not store HDR10 (use .png for a HDR export)";
+         }
+         const float sdrWhiteNits = job.sdrWhiteNits;
+         ConvertRGB10A2ToSRGBA8(static_cast<uint8_t*>(tex->data()), static_cast<const uint8_t*>(_data), _width, _height, _pitch, pq, sdrWhiteNits);
+         success = true;
+         break;
+      }
+
+      case bgfx::TextureFormat::RGBA16F:
+      {
+         // Floating point swapchains are only created for scRGB output (linear Rec.709, 1.0 is 80 nits). Saved as PNG, exported as HDR10
+         // (see SaveHDR10PNG), other file formats get a SDR conversion (highlights above the display SDR white level are clipped)
+         if (job.colorSpace == VPX::BackBufferColorSpace::SCRGB && lowerCase(PathToUTF8(path.extension())) == ".png")
+         {
+            const uint8_t* const src = static_cast<const uint8_t*>(_data);
+            success = SaveHDR10PNG(path, _width, _height, 16,
+               [src, _height, _pitch, _yflip, _width](uint32_t y, uint16_t* __restrict rgb)
+               {
+                  const uint16_t* const __restrict srcRow = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(_yflip ? _height - 1 - y : y) * _pitch);
+                  constexpr float scRGBToPQ = 80.f / 10000.f; // scRGB 1.0 is 80 nits, PQ 1.0 is 10000 nits
+                  for (uint32_t x = 0; x < _width; x++, rgb += 3)
+                     LinearRec709ToPQ16(half2float(srcRow[x * 4 + 0]) * scRGBToPQ, half2float(srcRow[x * 4 + 1]) * scRGBToPQ, half2float(srcRow[x * 4 + 2]) * scRGBToPQ, rgb);
+               });
+            if (!success)
+            {
+               PLOGE << "Failed to save HDR screenshot " << PathToUTF8(path);
+            }
+            hdrSaved = true;
+            break;
+         }
+         if (job.colorSpace == VPX::BackBufferColorSpace::SCRGB)
+         {
+            PLOGI << "Screenshot " << PathToUTF8(path) << " is converted to SDR as its file format can not store HDR (use .png for a HDR export)";
+         }
+         ConvertScRGBToSRGBA8(static_cast<uint8_t*>(tex->data()), static_cast<const uint8_t*>(_data), _width, _height, _pitch, job.sdrWhiteNits);
+         success = true;
+         break;
+      }
+
+      case bgfx::TextureFormat::RGB8: // Unsupported yet
+      default: // Other formats are not supported either
+         break;
+      }
+
+      if (success && !hdrSaved)
+      {
+         if (_yflip)
+            tex->FlipY();
+         success = tex->Save(path);
+      }
+   }
+   return success;
+}
+
+void RenderDevice::QueueScreenshotProcessing(ScreenshotProcessJob&& job)
+{
+   auto jobPtr = std::make_shared<ScreenshotProcessJob>(std::move(job));
+   {
+      std::lock_guard lock(m_screenshotMutex);
+      for (ScreenshotBatch& batch : m_screenshotBatches)
+         if (batch.id == jobPtr->batchId)
+         {
+            batch.jobsPending++;
+            break;
+         }
+   }
+   m_screenshotProcessPool->enqueue_block(
+      [this, jobPtr]()
+      {
+         const bool success = ProcessScreenshotJob(*jobPtr);
+         std::lock_guard lock(m_screenshotCompletionMutex);
+         m_screenshotProcessCompletions.push_back({ jobPtr->filename, jobPtr->batchId, success });
+      });
+}
+
+void RenderDevice::ProcessScreenshotCompletions()
+{
+   const std::lock_guard handoffLock(m_screenshotHandoffMutex);
+   vector<ScreenshotProcessResult> completions;
+   {
+      std::lock_guard lock(m_screenshotCompletionMutex);
+      completions.swap(m_screenshotProcessCompletions);
+   }
+   for (const ScreenshotProcessResult& result : completions)
+   {
+      std::function<void(bool)> callback;
+      bool fireCallback = false;
+      bool callbackSuccess = false;
+      {
+         std::lock_guard lock(m_screenshotMutex);
+         for (auto it = m_screenshotBatches.begin(); it != m_screenshotBatches.end(); ++it)
+            if (it->id == result.batchId)
+            {
+               it->jobsPending--;
+               it->success &= result.success;
+               if (it->outputsPending == 0 && it->jobsPending == 0)
+               {
+                  fireCallback = true;
+                  callbackSuccess = it->success;
+                  callback = it->callback;
+                  m_screenshotBatches.erase(it);
+               }
+               break;
+            }
+      }
+      if (fireCallback)
+         callback(callbackSuccess);
+   }
+}
+
+void RenderDevice::OnScreenshotCaptured(
+   const char* _filePath, uint32_t _width, uint32_t _height, uint32_t _pitch, bgfx::TextureFormat::Enum _format, const void* _data, uint32_t _size, bool _yflip)
+{
+   // Copy pixels synchronously because BGFX window captures only lend them for the callback,
+   // then process conversion, encoding and disk I/O on the worker pool.
+   const std::lock_guard handoffLock(m_screenshotHandoffMutex);
+   ScreenshotProcessJob job;
+   {
+      std::lock_guard lock(m_screenshotMutex);
+      const std::filesystem::path path = PathFromUTF8(_filePath);
       int index = -1;
       for (int i = 0; i < (int)m_screenshotFilename.size(); i++)
          if (m_screenshotFilename[i] == path)
@@ -149,77 +513,121 @@ void RenderDevice::OnScreenshotCaptured(const char* _filePath, uint32_t _width, 
             index = i;
             break;
          }
-      // Drop stale/duplicate captures that are no longer pending (e.g. a late delivery of a request
-      // that was already re-issued by the timeout path), instead of saving them again or double-firing.
       if (index < 0)
          return;
+      const uint32_t batchId = m_screenshotBatchId[index];
+      for (ScreenshotBatch& batch : m_screenshotBatches)
+         if (batch.id == batchId)
+         {
+            batch.outputsPending--;
+            break;
+         }
       m_screenshotFilename.erase(m_screenshotFilename.begin() + index);
-      // Keep the window list in sync so that each entry still maps to its capture file (used by the request loop, notably for capture retries)
+      const VPX::Window* const capturedWnd = index < (int)m_screenshotWindow.size() ? m_screenshotWindow[index] : nullptr;
       if (index < (int)m_screenshotWindow.size())
          m_screenshotWindow.erase(m_screenshotWindow.begin() + index);
+      if (index < (int)m_screenshotRenderTarget.size())
+         m_screenshotRenderTarget.erase(m_screenshotRenderTarget.begin() + index);
+      if (index < (int)m_screenshotTargetReadback.size())
+         m_screenshotTargetReadback.erase(m_screenshotTargetReadback.begin() + index);
+      if (index < (int)m_screenshotBatchId.size())
+         m_screenshotBatchId.erase(m_screenshotBatchId.begin() + index);
+      if (index < (int)m_screenshotFrameDelay.size())
+         m_screenshotFrameDelay.erase(m_screenshotFrameDelay.begin() + index);
 
-      bool success = false;
-      if (auto tex = BaseTexture::Create(_width, _height, BaseTexture::SRGBA); tex)
+      job.filename = path;
+      job.batchId = batchId;
+      job.width = _width;
+      job.height = _height;
+      job.pitch = _pitch;
+      job.format = _format;
+      job.yflip = _yflip;
+      job.colorSpace = capturedWnd != nullptr ? capturedWnd->GetBackBufferColorSpace() : VPX::BackBufferColorSpace::SRGB;
+      job.sdrWhiteNits = capturedWnd != nullptr ? capturedWnd->GetSDRWhitePoint() * 80.f : 80.f;
+      auto pixels = std::make_shared<vector<uint8_t>>();
+      if (_data != nullptr && _size != 0)
       {
-         switch (_format)
-         {
-         case bgfx::TextureFormat::RGBA8:
-            if (_pitch == _width * 4)
-               memcpy(tex->data(), _data, _size);
-            else
-            {
-               for (unsigned int i = 0; i < _height; i++)
-                  bx::memCopy(static_cast<uint8_t*>(tex->data()) + i * (_width * 4), static_cast<const uint8_t*>(_data) + i * _pitch, _width * 4);
-            }
-            success = true;
-            break;
-
-         case bgfx::TextureFormat::BGRA8:
-            if (_pitch == _width * 4)
-               copy_bgra_rgba<false>(static_cast<uint32_t*>(tex->data()), static_cast<const uint32_t*>(_data), (size_t)_width * _height);
-            else
-            {
-               for (unsigned int i = 0; i < _height; i++)
-               {
-                  const uint32_t* src = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(_data) + i * _pitch);
-                  uint32_t* dst = static_cast<uint32_t*>(tex->data()) + i * _width;
-                  copy_bgra_rgba<false>(dst, src, _width);
-               }
-            }
-            success = true;
-            break;
-
-         case bgfx::TextureFormat::RGB8: // Unsupported yet
-         default: // HDR, ... are not supported either
-            break;
-         }
-
-         if (success)
-         {
-            if (_yflip)
-               tex->FlipY();
-            success = tex->Save(path);
-         }
+         const uint8_t* const bytes = static_cast<const uint8_t*>(_data);
+         pixels->assign(bytes, bytes + _size);
       }
-      m_screenshotSuccess &= success;
-      if (m_screenshotFilename.empty())
-      {
-         // Release the request state to stop the render thread request loop (window list and retry countdown)
-         m_screenshotWindow.clear();
-         m_screenshotFrameDelay = 0;
-         fireCallback = true;
-         callbackSuccess = m_screenshotSuccess;
-         callback = m_screenshotCallback;
-      }
+      job.data = std::move(pixels);
    }
-   // Fire outside the lock: the callback may take other locks (e.g. the capture mutex) or re-enter CaptureScreenshot
-   if (fireCallback)
-      callback(callbackSuccess);
+   QueueScreenshotProcessing(std::move(job));
 }
 
-bgfx::TextureFormat::Enum RenderDevice::SelectBackBufferFormat(const VPX::Window* wnd, bgfx::TextureFormat::Enum defaultFormat, bool allowHDR10) const
+// The functions below check backend capabilities, evaluated by BGFX once at init for the main window surface. They are not a display
+// state: the display must also be in HDR mode (see allowHDRColorSpace in RenderThread).
+static bool IsBackBufferFormatSupported(bgfx::TextureFormat::Enum format)
+{
+   return (bgfx::getCaps()->formats[format] & BGFX_CAPS_FORMAT_TEXTURE_BACKBUFFER) != 0;
+}
+
+// Whether the backend can present a RGB10A2 swapchain in the HDR10 (PQ BT.2020) colorspace. BGFX_CAPS_HDR10 alone is not enough:
+// under Vulkan, it is also set when the surface only lists RGBA16F in scRGB, and HDR10 would then silently fall back to sRGB.
+// Caps::colorSpace[Bt2100Pq] requires the surface to list the PQ colorspace (with any format). DX11/DX12 and Metal set both together.
+static bool IsHDR10OutputSupported()
+{
+   const bgfx::Caps* const caps = bgfx::getCaps();
+   return (caps->supported & BGFX_CAPS_HDR10) != 0 && caps->colorSpace[bgfx::ColorSpace::Bt2100Pq] && IsBackBufferFormatSupported(bgfx::TextureFormat::RGB10A2);
+}
+
+// Whether the backend can present a RGBA16F swapchain in the scRGB (linear Rec.709, 1.0 is 80 nits) colorspace. DX11/DX12: same condition
+// as HDR10 (a display in HDR mode at init). Metal: macOS displays with EDR headroom, where 1.0 is the SDR white (BGFX checks the main
+// screen, not the one of the window, so a window on another screen may get the wrong capability). Vulkan: the surface must
+// list VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT (with any format, see the Vulkan note in RenderThread). OpenGL: never.
+static bool IsScRGBOutputSupported()
+{
+   return bgfx::getCaps()->colorSpace[bgfx::ColorSpace::ScRgb] && IsBackBufferFormatSupported(bgfx::TextureFormat::RGBA16F);
+}
+
+// Backbuffer format for HDR output (RGB10A2 for HDR10, RGBA16F for scRGB) following Player.HDROutputColorSpace (RenderDevice::m_hdrOutputMode)
+// and the backend support, or Count if HDR output is not supported.
+static bgfx::TextureFormat::Enum SelectHDRBackBufferFormat(const int hdrOutputMode)
+{
+   const bgfx::TextureFormat::Enum hdr10 = IsHDR10OutputSupported() ? bgfx::TextureFormat::RGB10A2 : bgfx::TextureFormat::Count;
+   const bgfx::TextureFormat::Enum scRGB = IsScRGBOutputSupported() ? bgfx::TextureFormat::RGBA16F : bgfx::TextureFormat::Count;
+   if (hdrOutputMode == 1) // scRGB first, HDR10 as fallback
+      return scRGB != bgfx::TextureFormat::Count ? scRGB : hdr10;
+   return hdr10 != bgfx::TextureFormat::Count ? hdr10 : scRGB; // HDR10 first, scRGB as fallback (default)
+}
+
+// Colorspace to request for a swapchain: HDR10 (PQ BT.2020) or scRGB if format is the requested HDR format (hdrFormat, see SelectHDRBackBufferFormat),
+// otherwise sRGB if explicitSRGB is set (Player.ColorManagedSDR), or the platform default (bgfx::ColorSpace::Count: sRGB under DX11/DX12/Vulkan/
+// OpenGL, the display colorspace without color management under Metal).
+static bgfx::ColorSpace::Enum SelectBackBufferColorSpace(bgfx::TextureFormat::Enum format, bgfx::TextureFormat::Enum hdrFormat, bool explicitSRGB)
+{
+   if (hdrFormat != bgfx::TextureFormat::Count && format == hdrFormat)
+      return format == bgfx::TextureFormat::RGBA16F ? bgfx::ColorSpace::ScRgb : bgfx::ColorSpace::Bt2100Pq;
+   return explicitSRGB ? bgfx::ColorSpace::Srgb : bgfx::ColorSpace::Count;
+}
+
+static const char* ColorSpaceName(bgfx::ColorSpace::Enum colorSpace)
+{
+   switch (colorSpace)
+   {
+   case bgfx::ColorSpace::Srgb: return "sRGB";
+   case bgfx::ColorSpace::DisplayP3: return "Display P3";
+   case bgfx::ColorSpace::ScRgb: return "scRGB";
+   case bgfx::ColorSpace::Bt2100Pq: return "HDR10";
+   case bgfx::ColorSpace::Bt2100Hlg: return "HLG";
+   default: return "default colorspace";
+   }
+}
+
+static VPX::BackBufferColorSpace ToVPXColorSpace(bgfx::ColorSpace::Enum colorSpace)
+{
+   switch (colorSpace)
+   {
+   case bgfx::ColorSpace::Bt2100Pq: return VPX::BackBufferColorSpace::HDR10_PQ;
+   case bgfx::ColorSpace::ScRgb: return VPX::BackBufferColorSpace::SCRGB;
+   default: return VPX::BackBufferColorSpace::SRGB;
+   }
+}
+
+bgfx::TextureFormat::Enum RenderDevice::SelectBackBufferFormat(const VPX::Window* wnd, bgfx::TextureFormat::Enum defaultFormat, bgfx::TextureFormat::Enum hdrFormat) const
 {
    // If we already have a backbuffer on this display, use the same format (it seems to cause issues on Linux otherwise, and the selection process should lead to the same result anyway)
+   // Except a RGBA16F one, only created for scRGB output (and composited as scRGB by DXGI whatever the requested colorspace): only reused for scRGB
    SDL_DisplayID displayId = SDL_GetDisplayForWindow(wnd->GetCore());
    for (const VPX::Window* existingWnd : m_outputWnd)
    {
@@ -227,7 +635,10 @@ bgfx::TextureFormat::Enum RenderDevice::SelectBackBufferFormat(const VPX::Window
          continue;
       if (SDL_DisplayID existingDisplayId = SDL_GetDisplayForWindow(existingWnd->GetCore()); existingDisplayId == displayId)
       {
-         return existingWnd->GetBackBuffer()->GetCoreColorFormat();
+         const bgfx::TextureFormat::Enum existingFormat = existingWnd->GetBackBuffer()->GetCoreColorFormat();
+         if (existingFormat == bgfx::TextureFormat::RGBA16F && hdrFormat != bgfx::TextureFormat::RGBA16F)
+            continue;
+         return existingFormat;
       }
    }
 
@@ -255,10 +666,10 @@ bgfx::TextureFormat::Enum RenderDevice::SelectBackBufferFormat(const VPX::Window
          case SDL_PIXELFORMAT_BGRA5551: defaultFormat = bgfx::TextureFormat::BGR5A1; break;
          case SDL_PIXELFORMAT_ARGB1555: defaultFormat = bgfx::TextureFormat::RGB5A1; break;
          case SDL_PIXELFORMAT_RGBA5551: defaultFormat = bgfx::TextureFormat::RGB5A1; break;
-         case SDL_PIXELFORMAT_XRGB2101010: defaultFormat = allowHDR10 ? bgfx::TextureFormat::RGB10A2 : bgfx::TextureFormat::RGBA8; break;
-         case SDL_PIXELFORMAT_ARGB2101010: defaultFormat = allowHDR10 ? bgfx::TextureFormat::RGB10A2 : bgfx::TextureFormat::RGBA8; break;
-         case SDL_PIXELFORMAT_XBGR2101010: defaultFormat = allowHDR10 ? bgfx::TextureFormat::RGB10A2 : bgfx::TextureFormat::BGRA8; break;
-         case SDL_PIXELFORMAT_ABGR2101010: defaultFormat = allowHDR10 ? bgfx::TextureFormat::RGB10A2 : bgfx::TextureFormat::BGRA8; break;
+         case SDL_PIXELFORMAT_XRGB2101010: defaultFormat = hdrFormat != bgfx::TextureFormat::Count ? hdrFormat : bgfx::TextureFormat::RGBA8; break;
+         case SDL_PIXELFORMAT_ARGB2101010: defaultFormat = hdrFormat != bgfx::TextureFormat::Count ? hdrFormat : bgfx::TextureFormat::RGBA8; break;
+         case SDL_PIXELFORMAT_XBGR2101010: defaultFormat = hdrFormat != bgfx::TextureFormat::Count ? hdrFormat : bgfx::TextureFormat::BGRA8; break;
+         case SDL_PIXELFORMAT_ABGR2101010: defaultFormat = hdrFormat != bgfx::TextureFormat::Count ? hdrFormat : bgfx::TextureFormat::BGRA8; break;
          default:
             PLOGE << "Unsupported SDL pixel format encountered: " << SDL_GetPixelFormatName(displayMode->format);
             defaultFormat = bgfx::TextureFormat::RGBA8;
@@ -294,10 +705,9 @@ bgfx::TextureFormat::Enum RenderDevice::SelectBackBufferFormat(const VPX::Window
             // until the swapchain format is negotiated against vkGetPhysicalDeviceSurfaceFormatsKHR in bgfx
             heuristic += fmt == bimg::TextureFormat::RGBA8 ? 1 : 0;
 #endif
-            if (allowHDR10) // This needs a display that support RGB10A2 backbuffer and the HDR10 colorspace (see DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-               heuristic += fmt == bimg::TextureFormat::RGB10A2 ? 50000 : 0;
-            // Note that RGB16F is not supported as BGFX does not report the swapchain capability (see DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) and we don't have a tonemapper for this colorspace
-            //if (allowHDR16F) heuristic += fmt == bimg::TextureFormat::RGBA16F ? 50000 : 0; 
+            // The HDR format needs a display in HDR mode, and the backend to support its colorspace (see SelectHDRBackBufferFormat)
+            if (hdrFormat != bgfx::TextureFormat::Count)
+               heuristic += bgfx::TextureFormat::Enum(fmt) == hdrFormat ? 50000 : 0;
             if (heuristic > colorSelect)
             {
                colorSelect = heuristic;
@@ -449,10 +859,15 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
    // somewhat deprecated anyway as some OS do not offer it at all, and others implement it through GPU multiplane overlay to actually achieve zero-overhead backbuffer flips)
    assert(rd->m_outputWnd[0]->GetWindowMode() != VPX::Window::WindowMode::ExclusiveFullscreen);
 
-   // Note: BGFX_CAPS_HDR10 below is a backend capability, not a display one, so the display state has to be
-   // checked as well: a 10 bit SDR display would otherwise be driven with PQ, and SDL then reports
-   // neither an SDR white point nor a headroom for the tonemapper to target, too
-   const bool allowHDR10ColorSpace = true //
+   // HDR output needs the display to be in HDR mode, as SelectHDRBackBufferFormat only checks backend capabilities: a 10 bit SDR display
+   // would otherwise be driven with PQ, without SDR white point nor headroom for the tonemapper to target.
+   // 'WCG' here means HDR output only (HDR10 or scRGB, see Player.HDROutputColorSpace). Wide color gamut on SDR
+   // displays (e.g. Windows Auto Color Management, which needs scRGB) is not supported: DX11/DX12 only offer scRGB, like HDR10, when a
+   // display is in HDR mode at init (supporting it needs a BGFX change). The caps are only evaluated at init: changing the HDR mode needs a restart.
+   // With Player.ColorManagedSDR (experimental), SDR output requests sRGB instead of the platform default: no change under DX11/DX12/Vulkan/
+   // OpenGL, color managed output under Metal.
+   const bool explicitSRGB = rd->m_colorManagedSDR;
+   const bool allowHDRColorSpace = true //
       && rd->m_outputWnd[0]->IsWCGDisplay() // Display must be in HDR mode
       && g_pplayer->m_playMode != Player::PlayMode::CaptureAttract // Disable WCG colorspace as it causes issues with video recording for the time being
       && !rd->m_isAnaglyph // Anaglyph stereo requires an sRGB colorspace
@@ -465,7 +880,7 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
       assert((init.reset & BGFX_RESET_VSYNC) == 0); // Display VSync must be disabled as we are synced by OpenXR on the headset display
       init.type = g_pplayer->m_vrDevice->GetGraphicContextType();
       init.platformData.context = g_pplayer->m_vrDevice->GetGraphicContext();
-      if ((init.type == bgfx::RendererType::Vulkan && !g_isAndroid) || init.type == bgfx::RendererType::Metal)
+      if ((init.type == bgfx::RendererType::Vulkan && !g_isAndroid) || init.type == bgfx::RendererType::Metal || init.type == bgfx::RendererType::Direct3D12)
          init.platformData.queue = g_pplayer->m_vrDevice->GetGraphicPlatformQueue();
       assert(init.platformData.context != nullptr);
       // For the time being, we do not support having a desktop swapchain along the headset swapchain under Vulkan, so we run BGFX in headless mode
@@ -486,6 +901,7 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
    // We first run in headless mode to initialize the underlying backend and try to gather information to select a supported backbuffer format
    // This is needed to select a safe backbuffer format but will fail under OpenGL or Linux. For these, we start using BGRA8 which seems to be supported everywhere and adjust afterward
    init.swapChain.formatColor = bgfx::TextureFormat::BGRA8;
+   bgfx::TextureFormat::Enum headlessHDRFormat = bgfx::TextureFormat::Count; // HDR backbuffer format if HDR output is allowed and supported, as reported by the headless pass
    if (init.swapChain.nwh && init.type != bgfx::RendererType::OpenGL && init.type != bgfx::RendererType::OpenGLES && init.type != bgfx::RendererType::Direct3D12)
    {
       const uint32_t width = init.swapChain.width;
@@ -497,7 +913,7 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
       init.platformData.queue = nullptr;
       init.swapChain.width = 0;
       init.swapChain.height = 0;
-      init.swapChain.flags &= ~BGFX_SWAP_CHAIN_HDR10;
+      init.swapChain.colorSpace = bgfx::ColorSpace::Count;
       init.swapChain.nwh = nullptr;
       init.swapChain.ndt = nullptr;
       init.platformData.context = nullptr;
@@ -506,7 +922,8 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
       {
          // Select the backbuffer color format, after initializing in headless mode to have access to the list of supported backbuffer format
          // This may fail on some backends that need a surface to report its capabilities (for example Linux/Vulkan)
-         init.swapChain.formatColor = rd->SelectBackBufferFormat(rd->m_outputWnd[0], bgfx::TextureFormat::Count, allowHDR10ColorSpace && (bgfx::getCaps()->supported & BGFX_CAPS_HDR10));
+         headlessHDRFormat = allowHDRColorSpace ? SelectHDRBackBufferFormat(rd->m_hdrOutputMode) : bgfx::TextureFormat::Count;
+         init.swapChain.formatColor = rd->SelectBackBufferFormat(rd->m_outputWnd[0], bgfx::TextureFormat::Count, headlessHDRFormat);
          bgfx::shutdown();
       }
       else
@@ -521,8 +938,11 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
       init.platformData.queue = queue;
    }
 
-   init.swapChain.flags &= ~BGFX_SWAP_CHAIN_HDR10; // Handle HDR10 color space (actually BGFX select colorspace based on the backbuffer format and discard this flag)
-   init.swapChain.flags |= init.swapChain.formatColor == bgfx::TextureFormat::RGB10A2 ? BGFX_SWAP_CHAIN_HDR10 : 0;
+   // The swapchain colorspace is requested explicitly (see SelectBackBufferColorSpace), BGFX ignores one not listed in Caps::colorSpace.
+   // BGFX_SWAP_CHAIN_HDR10 is not used: it is BGFX's legacy way to derive the colorspace from the format, ignored when a colorspace is requested.
+   // Backends without a headless pass (OpenGL, DX12, or when it failed) start in SDR and get their colorspace from the validation below.
+   init.swapChain.flags &= ~BGFX_SWAP_CHAIN_HDR10;
+   init.swapChain.colorSpace = SelectBackBufferColorSpace(init.swapChain.formatColor, headlessHDRFormat, explicitSRGB);
    bgfx::renderFrame();
    if (!bgfx::init(init))
    {
@@ -541,18 +961,42 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
    if (init.swapChain.nwh)
    {
       // Validate the backbuffer format now that we have a swapchain (handles buggy platforms like Linux/Vulkan where capabilities of the swapchain is only reported after creation of the swapchain...)
+      // The colorspace as well, as the surface capabilities may differ from the headless ones (or the headless pass was skipped).
       const bgfx::TextureFormat::Enum initFormatColor = init.swapChain.formatColor;
-      init.swapChain.formatColor = rd->SelectBackBufferFormat(rd->m_outputWnd[0], initFormatColor, allowHDR10ColorSpace && (bgfx::getCaps()->supported & BGFX_CAPS_HDR10));
-      if (initFormatColor != init.swapChain.formatColor)
+      const bgfx::ColorSpace::Enum initColorSpace = init.swapChain.colorSpace;
+      const bgfx::TextureFormat::Enum hdrFormat = allowHDRColorSpace ? SelectHDRBackBufferFormat(rd->m_hdrOutputMode) : bgfx::TextureFormat::Count;
+      init.swapChain.formatColor = rd->SelectBackBufferFormat(rd->m_outputWnd[0], initFormatColor, hdrFormat);
+      init.swapChain.colorSpace = SelectBackBufferColorSpace(init.swapChain.formatColor, hdrFormat, explicitSRGB);
+      if (initFormatColor != init.swapChain.formatColor || initColorSpace != init.swapChain.colorSpace)
       {
-         init.swapChain.flags &= ~BGFX_SWAP_CHAIN_HDR10;
-         init.swapChain.flags |= init.swapChain.formatColor == bgfx::TextureFormat::RGB10A2 ? BGFX_SWAP_CHAIN_HDR10 : 0;
          bgfx::reset(init.reset, &init.swapChain);
+         rd->InvalidateUniformCache();
+      }
+      // Note: under Vulkan, the colorspace BGFX finally uses is not reported back. The caps tell that the surface lists the HDR10 (or scRGB)
+      // colorspace with any format, and RGB10A2 (or RGBA16F) with any colorspace. If the driver does not list the exact pair, BGFX silently
+      // falls back to sRGB while we still output HDR values (washed out or overblown image). Undetectable, so only log a hint.
+      // DX11/DX12 and Metal are not affected (their HDR caps imply RGB10A2 in HDR10 and RGBA16F in scRGB).
+      if (bgfx::getRendererType() == bgfx::RendererType::Vulkan
+         && (init.swapChain.colorSpace == bgfx::ColorSpace::Bt2100Pq || init.swapChain.colorSpace == bgfx::ColorSpace::ScRgb))
+      {
+         const char* const hdrName = init.swapChain.colorSpace == bgfx::ColorSpace::ScRgb ? "scRGB" : "HDR10";
+#if BX_PLATFORM_WINDOWS
+         PLOGW << hdrName << " output requested under Vulkan: the driver may not support the " << hdrName << " colorspace for this display, which can not "
+                  "be verified. If the image looks washed out, try updating the graphics driver, select the Direct3D 11 or Direct3D 12 "
+                  "backend, or disable HDR in the OS";
+#else
+         PLOGW << hdrName << " output requested under Vulkan: the driver may not support the " << hdrName << " colorspace for this display, which can not "
+                  "be verified. If the image looks washed out, try updating the graphics driver, or disable HDR in the OS";
+#endif
       }
    }
 
+   rd->m_hdrOutputAllowed = allowHDRColorSpace;
+   rd->m_scRGBOutputSupported = IsScRGBOutputSupported();
+
    PLOGI << "BGFX initialized using " << bgfx::getRendererName(bgfx::getRendererType()) << " backend (" << init.swapChain.width << 'x' << init.swapChain.height << " "
-         << bimg::getName(bimg::TextureFormat::Enum(init.swapChain.formatColor)) << ')';
+         << bimg::getName(bimg::TextureFormat::Enum(init.swapChain.formatColor)) << ' ' << ColorSpaceName(init.swapChain.colorSpace) << ')';
+   rd->ConfigureUniformCacheBackend();
 
    const uint16_t vendorId = bgfx::getCaps()->vendorId;
    string vendorString;
@@ -584,7 +1028,7 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
    {
       RenderTarget* backbuffer = new RenderTarget(rd, SurfaceType::RT_DEFAULT, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, init.swapChain.formatColor, BGFX_INVALID_HANDLE,
          init.swapChain.formatDepthStencil, "BackBuffer", init.swapChain.width, init.swapChain.height, BGFXtoVPXTextureFormat(init.swapChain.formatColor));
-      rd->m_outputWnd[0]->SetBackBuffer(backbuffer, (init.swapChain.flags & BGFX_SWAP_CHAIN_HDR10) != 0);
+      rd->m_outputWnd[0]->SetBackBuffer(backbuffer, ToVPXColorSpace(init.swapChain.colorSpace));
       rd->m_framePending = false; // Request first frame to be prepared as soon as possible
    }
 
@@ -601,6 +1045,8 @@ void RenderDevice::RenderThread(RenderDevice* rd, bgfx::Init init)
    else
 #endif
       rd->BGFXDesktopRenderLoop(init);
+
+   rd->DestroyRenderTargetScreenshotTextures();
 
    // Signal that the render loop has fully exited (no more rendering) so the destructor can free render
    // resources without racing an in-flight frame still using them
@@ -633,11 +1079,11 @@ void RenderDevice::BGFXOpenXRRenderLoop(const bgfx::Init& init)
             // Set acquired swapchain images as render target, request a new renderframe from GameLogic thread, and wait for it
             BEGIN_SPAN(tagSpanFF, "vpxWaitFrame")
             g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_WAIT);
-            m_outputWnd[0]->SetBackBuffer(vrRenderTarget, false);
+            m_outputWnd[0]->SetBackBuffer(vrRenderTarget);
             m_frameRequested = true; // Open the render frame gate while a valid output target is bound
             m_frameReadySem.acquire();
             m_frameRequested = false;
-            m_outputWnd[0]->SetBackBuffer(nullptr, false); // as the vrRenderTarget is not valid outside of this scope
+            m_outputWnd[0]->SetBackBuffer(nullptr); // as the vrRenderTarget is not valid outside of this scope
             g_pplayer->m_renderProfiler->ExitProfileSection();
             END_SPAN(tagSpanFF)
             if (!m_framePending)
@@ -657,25 +1103,7 @@ void RenderDevice::BGFXOpenXRRenderLoop(const bgfx::Init& init)
                g_pplayer->m_vrDevice->UpdateVisibilityMask(this);
                g_pplayer->m_renderProfiler->ExitProfileSection();
                END_SPAN(tagSpan)
-            }
-
-            {
-               // Screenshot state is concurrently written by the logic thread in CaptureScreenshot
-               std::lock_guard lock(m_screenshotMutex);
-               if (m_screenshotFrameDelay > 0)
-               {
-                  m_screenshotFrameDelay--;
-                  if (m_screenshotFrameDelay == 0)
-                  {
-                     for (size_t i = 0; i < m_screenshotWindow.size(); i++)
-                     {
-                        if (m_screenshotWindow[i] == m_outputWnd[0])
-                           RequestVRScreenshot(vrRenderTarget, m_screenshotFilename[i]);
-                        else if (RenderTarget* const bb = m_screenshotWindow[i]->GetBackBuffer(); bb)
-                           bgfx::requestScreenShot(bb->GetCoreFrameBuffer(), PathToUTF8(m_screenshotFilename[i]).c_str()); // Passed back as is to OnScreenshotCaptured
-                     }
-                  }
-               }
+               ProcessScreenshotRequests(vrRenderTarget);
             }
 
             // Request BGFX to submit to GPU (calls bgfx::frame())
@@ -687,9 +1115,11 @@ void RenderDevice::BGFXOpenXRRenderLoop(const bgfx::Init& init)
                Flip();
             m_frameIndex++;
             ProcessVRScreenshot();
+            ProcessRenderTargetScreenshots();
+            ProcessScreenshotCompletions();
             const bgfx::Stats* stats = bgfx::getStats();
             const uint64_t bgfxSubmit = (stats->cpuTimeEnd - stats->cpuTimeBegin) * 1000000ull / stats->cpuTimerFreq;
-            g_pplayer->m_logicProfiler.OnPresented(usec() - bgfxSubmit);
+            g_pplayer->m_logicProfiler.OnPresented(SDL_GetTicksNS() / 1000 - bgfxSubmit);
             g_pplayer->m_renderProfiler->ExitProfileSection();
             g_pplayer->m_renderProfiler->AdjustBGFXSubmit(static_cast<uint32_t>(bgfxSubmit));
             END_SPAN(tagSpan)
@@ -742,8 +1172,9 @@ void RenderDevice::ProcessVRScreenshot()
    const std::filesystem::path filename = m_vrScreenshotFilename;
    m_vrScreenshotFilename.clear();
    const string path = PathToUTF8(filename);
+   // Texture readbacks come in the texture memory row order: bottom-up on OpenGL/GLES (window captures get their flag from BGFX)
    OnScreenshotCaptured(path.c_str(), m_vrScreenshotWidth, m_vrScreenshotHeight, m_vrScreenshotWidth * 4, bgfx::TextureFormat::RGBA8, m_vrScreenshotData.data(),
-      static_cast<uint32_t>(m_vrScreenshotData.size()), false);
+      static_cast<uint32_t>(m_vrScreenshotData.size()), bgfx::getCaps()->originBottomLeft);
 }
 #endif
 
@@ -812,6 +1243,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
          swapChain.height = m_outputWnd[0]->GetBackBuffer()->GetHeight();
          swapChain.nwh = nwh;
          bgfx::reset(init.reset | (bgfxVSync ? BGFX_RESET_VSYNC : BGFX_RESET_NONE), &swapChain);
+         InvalidateUniformCache();
       }
 #endif
 
@@ -887,6 +1319,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
             swapChain.nwh = nwh;
 #endif
             bgfx::reset(init.reset | (bgfxVSync ? BGFX_RESET_VSYNC : BGFX_RESET_NONE), &swapChain);
+            InvalidateUniformCache();
          }
       }
 
@@ -940,6 +1373,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
             const bool isMainSwpachain = wnd == m_outputWnd[0];
             if ((windowWidth != wnd->GetBackBuffer()->GetWidth()) || (windowHeight != wnd->GetBackBuffer()->GetHeight()))
             {
+               PLOGI << "Resizing the back buffer from " << wnd->GetBackBuffer()->GetWidth() << 'x' << wnd->GetBackBuffer()->GetHeight() << " to " << windowWidth << 'x' << windowHeight << (isMainSwpachain ? " (playfield)" : "");
                // Request BGFX to process the submitted render frame before reseting / deleting the swapchain it rely on
                Flip();
                if (isMainSwpachain)
@@ -951,6 +1385,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
                   swapChain.nwh = nwh;
 #endif
                   bgfx::reset(init.reset | (bgfxVSync ? BGFX_RESET_VSYNC : BGFX_RESET_NONE), &swapChain);
+                  InvalidateUniformCache();
                   m_outputWnd[0]->GetBackBuffer()->SetSize(windowWidth, windowHeight);
                }
                else
@@ -960,6 +1395,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
                   RemoveWindow(wnd);
                   delete backbuffer;
                   bgfx::frame(BGFX_FRAME_FLUSH); // We must destroy the swapchain before attaching a new swapchain
+                  InvalidateUniformCache();
                   AddWindow(wnd);
                }
                break;
@@ -969,6 +1405,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
          m_framePending = false;
          g_pplayer->m_renderProfiler->ExitProfileSection();
          END_SPAN(tagSpan)
+         ProcessScreenshotRequests();
       }
 
 #if BX_PLATFORM_WINDOWS
@@ -982,7 +1419,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
 
       // Submit from BGFX to GPU and schedule swapchain flip, eventually blocking until a VSYNC happens if enabled and the swapchain queue is filled
       {
-         const uint64_t now = usec();
+         const uint64_t now = SDL_GetTicksNS() / 1000;
          BEGIN_SPAN(tagSpan, "BGFX->GPU")
          lastSubmitTimestamp = now;
          g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_FLIP);
@@ -997,7 +1434,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
          }
          // If we have waited for a VSYNC, we can adjust the estimated present time to be just before the end of the wait
          if (needsVSync)
-            m_presentTimestampReference = usec();
+            m_presentTimestampReference = SDL_GetTicksNS() / 1000;
          END_SPAN(tagSpan)
       }
 
@@ -1022,7 +1459,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
          bgfx::waitForSwapchain();
          g_pplayer->m_renderProfiler->ExitProfileSection();
          // Evaluate latency as the delay between when we submitted the frame data and when the swapchain has an empty slot (as this denotes that the Present operation has been performed)
-         const uint64_t now = usec();
+         const uint64_t now = SDL_GetTicksNS() / 1000;
          m_renderLatency = static_cast<float>((double)(now - lastSubmitTimestamp) / 1000000.0) // Time spent since pushing data to the GPU until consumed by swapchain
             + static_cast<float>(init.swapChain.maxFrameLatency - 1) / m_outputWnd[0]->GetRefreshRate(); // Time that will be spent in the GPU queue before display (if any)
          END_SPAN(tagSpan)
@@ -1044,6 +1481,12 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
             accumulatedDeviation -= targetFrameLength;
          targetFrameLength -= accumulatedDeviation;
       }
+      else if (!needsVSync && g_pplayer->IsUIOnlyFrameRateLimited())
+      {
+         targetFrameLength = displayFrameLength;
+         if (g_pplayer->GetTargetRefreshRate() < m_outputWnd[0]->GetRefreshRate())
+            targetFrameLength = static_cast<int64_t>(1000000. / static_cast<double>(g_pplayer->GetTargetRefreshRate()));
+      }
       else if (!needsVSync && g_pplayer->GetTargetRefreshRate() < 10000.f)
       {
          // User has disabled VSync with a FPS bound, so apply it
@@ -1059,7 +1502,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
       {
          BEGIN_SPAN(tagSpan, "WaitSync")
          g_pplayer->m_renderProfiler->EnterProfileSection(FrameProfiler::PROFILE_RENDER_SLEEP);
-         const uint64_t now = usec();
+         const uint64_t now = SDL_GetTicksNS() / 1000;
          if (const uint64_t targetTimeStamp = lastSyncTimestamp + targetFrameLength; now < targetTimeStamp)
          {
             // PLOGI << std::format("Soft sleep: {:5.3f}ms", (targetTimeStamp - now) / 1000.);
@@ -1068,7 +1511,7 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
          g_pplayer->m_renderProfiler->ExitProfileSection();
          END_SPAN(tagSpan)
       }
-      lastSyncTimestamp = usec();
+      lastSyncTimestamp = SDL_GetTicksNS() / 1000;
 
       {
          // Push present event (used to evaluate input latency) as we have either waited for VSync or performed software FPS throttling
@@ -1088,25 +1531,8 @@ void RenderDevice::BGFXDesktopRenderLoop(const bgfx::Init& init)
          }
       }
 
-      // Screenshot handling (state is concurrently written by the logic thread in CaptureScreenshot)
-      {
-         std::lock_guard lock(m_screenshotMutex);
-         if (!m_screenshotWindow.empty())
-         {
-            m_screenshotFrameDelay--;
-            if (m_screenshotFrameDelay == 0)
-               for (size_t i = 0; i < m_screenshotWindow.size(); i++)
-                  bgfx::requestScreenShot(m_screenshotWindow[i]->GetBackBuffer()->GetCoreFrameBuffer(), PathToUTF8(m_screenshotFilename[i]).c_str());
-            else if (m_screenshotFrameDelay < -60)
-            {
-               // Sadly BGFX will silently fails screenshot capture, so if after 60 frames we did not get it, we try again
-               PLOGE << "Screenshot capture timed out. Requesting it again";
-               for (size_t i = 0; i < m_screenshotWindow.size(); i++)
-                  bgfx::requestScreenShot(m_screenshotWindow[i]->GetBackBuffer()->GetCoreFrameBuffer(), PathToUTF8(m_screenshotFilename[i]).c_str());
-               m_screenshotFrameDelay = 0; // Rearm timeout for the next retry (wait another 60 frames before retrying again)
-            }
-         }
-      }
+      ProcessRenderTargetScreenshots();
+      ProcessScreenshotCompletions();
    }
 
 #if BX_PLATFORM_WINDOWS
@@ -1193,22 +1619,36 @@ void APIENTRY GLDebugMessageCallback(GLenum source, GLenum type, GLuint id, GLen
 
 void RenderDevice::CaptureGLScreenshot()
 {
-   assert(m_screenshotFilename.size() == 1);
-   const std::filesystem::path screenshotFilename = m_screenshotFilename[0];
+   assert(!m_screenshotFilename.empty());
+   const vector<std::filesystem::path> screenshotFilenames = m_screenshotFilename;
+   const vector<VPX::Window*> screenshotWindows = m_screenshotWindow;
+   const vector<RenderTarget*> screenshotRenderTargets = m_screenshotRenderTarget;
    m_screenshotFilename.clear();
    m_screenshotWindow.clear();
+   m_screenshotRenderTarget.clear();
    m_screenshotFrameDelay = 0;
-   bool success = false;
-   int width = m_outputWnd[0]->GetWidth();
-   int height = m_outputWnd[0]->GetHeight();
-   if (auto tex = BaseTexture::Create(width, height, BaseTexture::SRGBA); tex)
+   bool success = true;
+   for (size_t outputIndex = 0; outputIndex < screenshotFilenames.size(); outputIndex++)
    {
-      m_outputWnd[0]->GetBackBuffer()->Activate();
-      glPixelStorei(GL_PACK_ALIGNMENT, 1);
-      glReadBuffer(GL_BACK);
-      glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tex->data());
-      tex->FlipY();
-      success = tex->Save(screenshotFilename);
+      RenderTarget* captureTarget = screenshotRenderTargets[outputIndex];
+      if (captureTarget == nullptr && screenshotWindows[outputIndex] != nullptr)
+         captureTarget = screenshotWindows[outputIndex]->GetBackBuffer();
+      bool outputSuccess = false;
+      if (captureTarget != nullptr)
+      {
+         const int width = captureTarget->GetWidth();
+         const int height = captureTarget->GetHeight();
+         if (auto tex = BaseTexture::Create(width, height, BaseTexture::SRGBA); tex)
+         {
+            captureTarget->Activate();
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadBuffer(captureTarget->IsBackBuffer() ? GL_BACK : GL_COLOR_ATTACHMENT0);
+            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tex->data());
+            tex->FlipY();
+            outputSuccess = tex->Save(screenshotFilenames[outputIndex]);
+         }
+      }
+      success = outputSuccess && success;
    }
    m_screenshotCallback(success);
 }
@@ -1273,57 +1713,61 @@ static constexpr D3DVERTEXELEMENT9 VertexImGuiElement[] = { { 0, 0 * sizeof(floa
 
 void RenderDevice::CaptureDX9Screenshot()
 {
-   assert(m_screenshotFilename.size() == 1);
-   const std::filesystem::path screenshotFilename = m_screenshotFilename[0];
+   assert(!m_screenshotFilename.empty());
+   const vector<std::filesystem::path> screenshotFilenames = m_screenshotFilename;
+   const vector<VPX::Window*> screenshotWindows = m_screenshotWindow;
+   const vector<RenderTarget*> screenshotRenderTargets = m_screenshotRenderTarget;
    m_screenshotFilename.clear();
    m_screenshotWindow.clear();
-   bool success = false;
+   m_screenshotRenderTarget.clear();
    m_screenshotFrameDelay = 0;
    IDirect3DDevice9* pd3dDevice = GetCoreDevice();
-   IDirect3DSurface9* pBackBuffer = NULL;
-   if (FAILED(pd3dDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &pBackBuffer)))
+   const auto captureOutput = [pd3dDevice](RenderTarget* captureTarget, const std::filesystem::path& screenshotFilename)
    {
-      m_screenshotCallback(false);
-      return;
-   }
-   D3DSURFACE_DESC desc;
-   pBackBuffer->GetDesc(&desc);
-   LPDIRECT3DSURFACE9 pSurface = NULL;
-   if (FAILED(pd3dDevice->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &pSurface, NULL)))
-   {
-      pBackBuffer->Release();
-      m_screenshotCallback(false);
-      return;
-   }
-   if (FAILED(pd3dDevice->GetRenderTargetData(pBackBuffer, pSurface)))
-   {
+      IDirect3DSurface9* const pSourceSurface = captureTarget == nullptr ? nullptr : captureTarget->GetCoreColorSurface();
+      if (pSourceSurface == nullptr)
+         return false;
+      D3DSURFACE_DESC desc;
+      pSourceSurface->GetDesc(&desc);
+      LPDIRECT3DSURFACE9 pSurface = NULL;
+      if (FAILED(pd3dDevice->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &pSurface, NULL)))
+         return false;
+      bool success = false;
+      if (SUCCEEDED(pd3dDevice->GetRenderTargetData(pSourceSurface, pSurface)))
+      {
+         D3DLOCKED_RECT lockedRect;
+         if (SUCCEEDED(pSurface->LockRect(&lockedRect, nullptr, D3DLOCK_READONLY)))
+         {
+            auto tex = BaseTexture::Create(desc.Width, desc.Height, BaseTexture::SRGBA);
+            if (tex)
+            {
+               // Row by row: the locked surface rows may be padded (lockedRect.Pitch >= width * 4), the texture rows are not
+               uint8_t* const __restrict bits = static_cast<uint8_t*>(tex->data());
+               const uint8_t* const __restrict pixels = static_cast<const uint8_t*>(lockedRect.pBits);
+               const size_t texPitch = tex->pitch();
+               for (unsigned int i = 0; i < desc.Height; ++i)
+               {
+                  uint8_t* const row = bits + i * texPitch;
+                  copy_bgra_rgba<true>(reinterpret_cast<unsigned int*>(row), reinterpret_cast<const unsigned int*>(pixels + (size_t)i * lockedRect.Pitch), desc.Width); // Backbuffer is BGRA
+                  for (unsigned int j = 0; j < desc.Width; ++j)
+                     row[j * 4 + 3] = 0xFF; // Make the image opaque
+               }
+               success = tex->Save(screenshotFilename);
+            }
+            pSurface->UnlockRect();
+         }
+      }
       pSurface->Release();
-      pBackBuffer->Release();
-      m_screenshotCallback(false);
-      return;
-   }
-   D3DLOCKED_RECT lockedRect;
-   if (FAILED(pSurface->LockRect(&lockedRect, nullptr, D3DLOCK_READONLY)))
+      return success;
+   };
+   bool success = true;
+   for (size_t outputIndex = 0; outputIndex < screenshotFilenames.size(); outputIndex++)
    {
-      pSurface->Release();
-      pBackBuffer->Release();
-      m_screenshotCallback(false);
-      return;
+      RenderTarget* captureTarget = screenshotRenderTargets[outputIndex];
+      if (captureTarget == nullptr && screenshotWindows[outputIndex] != nullptr)
+         captureTarget = screenshotWindows[outputIndex]->GetBackBuffer();
+      success = captureOutput(captureTarget, screenshotFilenames[outputIndex]) && success;
    }
-   auto tex = BaseTexture::Create(desc.Width, desc.Height, BaseTexture::SRGBA);
-   if (tex)
-   {
-      uint8_t* const __restrict bits = static_cast<uint8_t*>(tex->data());
-      const uint8_t* const __restrict pixels = static_cast<uint8_t*>(lockedRect.pBits);
-      copy_bgra_rgba<true>((unsigned int*)(tex->data()), (const unsigned int*)lockedRect.pBits, desc.Width * desc.Height); // Backbuffer is BGRA
-      //memcpy(bits, pixels, lockedRect.Pitch * desc.Height);
-      for (unsigned int i = 0; i < desc.Height; ++i)
-         for (unsigned int j = 0; j < desc.Width; ++j)
-            bits[i * lockedRect.Pitch + j * 4 + 3] = 0xFF; // Make the image opaque
-      success = tex->Save(screenshotFilename);
-   }
-   pSurface->Release();
-   pBackBuffer->Release();
    m_screenshotCallback(success);
 }
 
@@ -1399,6 +1843,10 @@ RenderDevice::RenderDevice(
    , m_bgfxCallback(*this)
    #endif
 {
+#ifdef ENABLE_BGFX
+   m_screenshotProcessPool = std::make_unique<progschj::ThreadPool>(std::clamp(std::thread::hardware_concurrency(), 2u, 4u));
+#endif
+
    // Main render target (playfield window or VR target)
    m_outputWnd.push_back(wnd);
    VPX::Window* swapchainWnd = wnd;
@@ -1415,9 +1863,10 @@ RenderDevice::RenderDevice(
 #else
       RenderTarget* backbuffer = new RenderTarget(this, SurfaceType::RT_DEFAULT, desktopWnd->GetPixelWidth(), desktopWnd->GetPixelHeight(), colorFormat::RGBA8);
 #endif
-      desktopWnd->SetBackBuffer(backbuffer, false);
+      desktopWnd->SetBackBuffer(backbuffer);
       desktopWnd->Show();
-      desktopWnd->RaiseAndFocus();
+      if (g_pplayer->m_playMode == Player::PlayMode::Play)
+         desktopWnd->RaiseAndFocus();
       m_outputWnd.push_back(desktopWnd);
       swapchainWnd = desktopWnd;
    }
@@ -1442,6 +1891,10 @@ RenderDevice::RenderDevice(
    int maxPrerenderedFrames = isVR ? 0 : g_settingsService.GetActiveSettings().GetPlayer_MaxPrerenderedFrames();
 
 #if defined(ENABLE_BGFX)
+   m_hdrOutputMode = g_settingsService.GetActiveSettings().GetPlayer_HDROutputColorSpace();
+   m_colorManagedSDR = g_settingsService.GetActiveSettings().GetPlayer_ColorManagedSDR();
+   m_hdrAncillaryWindows = g_settingsService.GetActiveSettings().GetPlayer_HDRAncillaryWindows();
+
    ///////////////////////////////////
    // BGFX device initialization
    bgfx::Init init;
@@ -1485,13 +1938,6 @@ RenderDevice::RenderDevice(
 
    init.callback = &m_bgfxCallback;
    init.fallback = true;
-   // Live editor sessions generate a lot of UI geometry each frame: raise the transient buffer arenas
-   // used for the LiveUI uploads (player sessions keep the BGFX defaults)
-   if ((g_pplayer->m_playMode == Player::PlayMode::LiveEdit) || (g_pplayer->m_playMode == Player::PlayMode::FullEdit))
-   {
-      init.limits.maxTransientVbSize = 32 * 1024 * 1024;
-      init.limits.maxTransientIbSize = 8 * 1024 * 1024;
-   }
    init.swapChain.width = swapchainWnd->GetPixelWidth();
    init.swapChain.height = swapchainWnd->GetPixelHeight();
    init.platformData.context = nullptr;
@@ -2047,6 +2493,10 @@ RenderDevice::RenderDevice(
 
 RenderDevice::~RenderDevice()
 {
+   // Wait for the asynchronous vertical blank waits (at most a frame), which write to this device
+   while (m_pendingVSyncWaits > 0)
+      std::this_thread::yield();
+
    #if defined(ENABLE_BGFX)
       // Suspend rendering before deleting anything that could be used
       m_renderDeviceAlive = false;
@@ -2054,11 +2504,16 @@ RenderDevice::~RenderDevice()
       // Wait for the render thread to actually leave its render loop: it may still be mid-frame (using the
       // shaders, meshes and textures freed below) since it only re-checks m_renderDeviceAlive between frames
       m_renderThreadStopped.acquire();
-   #endif
+      if (m_screenshotProcessPool)
+      {
+         m_screenshotProcessPool->wait_until_nothing_in_flight();
+         m_screenshotProcessPool.reset();
+      }
+#endif
 
-   m_quadMeshBuffer = nullptr;
+      m_quadMeshBuffer = nullptr;
 
-   #if defined(ENABLE_DX9)
+#if defined(ENABLE_DX9)
       m_pD3DDevice->SetStreamSource(0, nullptr, 0, 0);
       m_pD3DDevice->SetIndices(nullptr);
       m_pD3DDevice->SetVertexShader(nullptr);
@@ -2220,14 +2675,28 @@ void RenderDevice::AddWindow(VPX::Window* wnd)
 #if defined(ENABLE_BGFX)
    if ((bgfx::getCaps()->supported & BGFX_CAPS_SWAP_CHAIN) == 0)
       return;
-   // HDR10 is not requested here, but SelectBackBufferFormat reuses the format of any backbuffer
-   // already on this display, so the playfield window can still hand back RGB10A2 - and BGFX derives
-   // the swapchain colorspace from the format. Such a window is HDR10/BT.2100 and has to report it
-   bgfx::TextureFormat::Enum bgfxFormat = SelectBackBufferFormat(wnd, bgfx::TextureFormat::Count, false);
-   const bool wcgBackBuffer = bgfxFormat == bgfx::TextureFormat::RGB10A2;
+   // By default, ancillary windows are SDR. SelectBackBufferFormat may still reuse the RGB10A2 format of a HDR10 backbuffer on the same
+   // display, which is then a 10 bit sRGB swapchain, matching the direct sRGB composition of ancillary windows (see Renderer::RenderAncillaryWindow).
+   // With the experimental Player.HDRAncillaryWindows, a window on a display in HDR mode uses the main window HDR colorspace instead, and
+   // Renderer::RenderAncillaryWindow converts its sRGB composition to it. The requested colorspace and the one reported to the window
+   // (SetBackBuffer) must always match. Note: the HDR caps are those of the main window surface: under Vulkan, a window on another display
+   // may not support its colorspace, which BGFX silently replaces by sRGB (see the Vulkan note in RenderThread).
+   bgfx::TextureFormat::Enum hdrFormat = bgfx::TextureFormat::Count;
+   if (m_hdrAncillaryWindows && wnd->IsWCGDisplay() && !m_outputWnd.empty() && m_outputWnd[0] != nullptr && m_outputWnd[0]->GetBackBuffer() != nullptr
+      && g_pplayer->m_playMode != Player::PlayMode::CaptureAttract && !m_isAnaglyph)
+   {
+      switch (m_outputWnd[0]->GetBackBufferColorSpace())
+      {
+      case VPX::BackBufferColorSpace::HDR10_PQ: hdrFormat = bgfx::TextureFormat::RGB10A2; break;
+      case VPX::BackBufferColorSpace::SCRGB: hdrFormat = bgfx::TextureFormat::RGBA16F; break;
+      default: break;
+      }
+   }
+   bgfx::TextureFormat::Enum bgfxFormat = SelectBackBufferFormat(wnd, bgfx::TextureFormat::Count, hdrFormat);
+   const bgfx::ColorSpace::Enum colorSpace = SelectBackBufferColorSpace(bgfxFormat, hdrFormat, m_colorManagedSDR);
    colorFormat vpxFormat = BGFXtoVPXTextureFormat(bgfxFormat);
    PLOGD << "Creating BGFX swap chain for window " << SDL_GetWindowTitle(wnd->GetCore()) << " (" << wnd->GetPixelWidth() << 'x' << wnd->GetPixelHeight() << " "
-         << bimg::getName(bimg::TextureFormat::Enum(bgfxFormat)) << ')';
+         << bimg::getName(bimg::TextureFormat::Enum(bgfxFormat)) << ' ' << ColorSpaceName(colorSpace) << ')';
    SDL_Window* sdlWnd = wnd->GetCore();
    void* nwh;
 #if BX_PLATFORM_LINUX || BX_PLATFORM_BSD
@@ -2261,15 +2730,11 @@ void RenderDevice::AddWindow(VPX::Window* wnd)
    swapChainDesc.width = wnd->GetPixelWidth();
    swapChainDesc.height = wnd->GetPixelHeight();
    swapChainDesc.formatColor = bgfxFormat;
+   swapChainDesc.colorSpace = colorSpace;
    bgfx::FrameBufferHandle fbh = bgfx::createFrameBuffer(swapChainDesc);
    m_outputWnd.push_back(wnd);
    wnd->SetBackBuffer(new RenderTarget(this, SurfaceType::RT_DEFAULT, fbh, BGFX_INVALID_HANDLE, bgfxFormat, BGFX_INVALID_HANDLE, bgfx::TextureFormat::Count,
-      "BackBuffer #" + std::to_string(m_outputWnd.size()), wnd->GetPixelWidth(), wnd->GetPixelHeight(), vpxFormat), wcgBackBuffer);
-   // Ancillary windows compose directly in sRGB (see Renderer::RenderAncillaryWindow), which only suits an sRGB backbuffer
-   // FIXME Correcting it needs the per window tonemapping pass, still disabled
-   if (wcgBackBuffer) {
-      PLOGW << "Window " << SDL_GetWindowTitle(wnd->GetCore()) << " shares an HDR10 display with the playfield window, its content may be too bright";
-   }
+      "BackBuffer #" + std::to_string(m_outputWnd.size()), wnd->GetPixelWidth(), wnd->GetPixelHeight(), vpxFormat), ToVPXColorSpace(colorSpace));
 #endif
 }
 
@@ -2290,33 +2755,271 @@ bool RenderDevice::DepthBufferReadBackAvailable() const
 #endif
 }
 
-void RenderDevice::CaptureScreenshot(const vector<VPX::Window*>& wnd, const vector<std::filesystem::path>& filename, const std::function<void(bool)>& callback, int frameDelay)
+uint32_t RenderDevice::CaptureScreenshot(
+   const vector<VPX::Window*>& wnd, const vector<RenderTarget*>& renderTargets, const vector<std::filesystem::path>& filename, const std::function<void(bool)>& callback, int frameDelay)
 {
    assert(frameDelay >= 1);
-   assert(wnd.size() == filename.size()); // Each requested window must have a target capture file
-   if (wnd.empty() || wnd.size() != filename.size())
+   assert(wnd.size() == filename.size());
+   assert(renderTargets.empty() || renderTargets.size() == wnd.size());
+   bool valid = !wnd.empty() && wnd.size() == filename.size() && (renderTargets.empty() || renderTargets.size() == wnd.size());
+   for (size_t i = 0; valid && i < wnd.size(); i++)
+   {
+      RenderTarget* const renderTarget = renderTargets.empty() ? nullptr : renderTargets[i];
+      valid = (wnd[i] == nullptr) != (renderTarget == nullptr);
+   }
+   if (!valid)
    {
       PLOGE << "Invalid screenshot capture request.";
       callback(false);
-      return;
+      return 0;
    }
+
+#if defined(ENABLE_BGFX)
+   std::lock_guard lock(m_screenshotMutex);
+   const uint32_t batchId = m_nextScreenshotBatchId++;
+   m_screenshotBatches.push_back({ batchId, static_cast<int>(wnd.size()), 0, true, callback });
+   for (size_t i = 0; i < wnd.size(); i++)
    {
-      // The render thread concurrently reads this state in its screenshot request loop and BGFX callback
+      RenderTarget* const renderTarget = renderTargets.empty() ? nullptr : renderTargets[i];
+      m_screenshotBatchId.push_back(batchId);
+      m_screenshotFrameDelay.push_back(frameDelay);
+      m_screenshotWindow.push_back(wnd[i]);
+      m_screenshotRenderTarget.push_back(renderTarget);
+      m_screenshotFilename.push_back(filename[i]);
+      m_screenshotTargetReadback.emplace_back();
+   }
+   return batchId;
+#else
+   {
       std::lock_guard lock(m_screenshotMutex);
       if (m_screenshotFilename.empty())
       {
          m_screenshotSuccess = true;
          m_screenshotWindow = wnd;
+         m_screenshotRenderTarget = renderTargets.empty() ? vector<RenderTarget*>(wnd.size(), nullptr) : renderTargets;
          m_screenshotFilename = filename;
          m_screenshotCallback = callback;
          m_screenshotFrameDelay = frameDelay;
-         return;
+         return 1;
       }
    }
    // Fire outside the lock as the callback may re-enter CaptureScreenshot or take other locks
    PLOGE << "Screenshot capture already in progress.";
    callback(false);
+   return 0;
+#endif
 }
+
+void RenderDevice::AbortScreenshots()
+{
+#if defined(ENABLE_BGFX)
+   // Waits for the render thread to leave a hand-off (pixels queued to the pool, batch callbacks), then keeps it out
+   const std::lock_guard handoffLock(m_screenshotHandoffMutex);
+   {
+      std::lock_guard lock(m_screenshotMutex);
+      // Pending render target readbacks keep their resource marked in use: BGFX may still write into it
+      m_screenshotBatches.clear();
+      m_screenshotBatchId.clear();
+      m_screenshotFrameDelay.clear();
+      m_screenshotWindow.clear();
+      m_screenshotRenderTarget.clear();
+      m_screenshotFilename.clear();
+      m_screenshotTargetReadback.clear();
+   }
+   if (m_screenshotProcessPool)
+      m_screenshotProcessPool->wait_until_nothing_in_flight();
+   std::lock_guard lock(m_screenshotCompletionMutex);
+   m_screenshotProcessCompletions.clear();
+#else
+   // Captured on the requesting thread: only the pending request is dropped
+   std::lock_guard lock(m_screenshotMutex);
+   m_screenshotFrameDelay = 0;
+   m_screenshotWindow.clear();
+   m_screenshotRenderTarget.clear();
+   m_screenshotFilename.clear();
+   m_screenshotCallback = [](bool) { };
+#endif
+}
+
+#if defined(ENABLE_BGFX)
+
+void RenderDevice::ProcessScreenshotRequests(RenderTarget* vrRenderTarget)
+{
+   std::lock_guard lock(m_screenshotMutex);
+   vector<size_t> failed;
+   for (size_t i = 0; i < m_screenshotWindow.size(); i++)
+   {
+      int& frameDelay = m_screenshotFrameDelay[i];
+      frameDelay--;
+      const bool initialRequest = frameDelay == 0;
+      const bool retryRequest = frameDelay < -60;
+      if (!initialRequest && !retryRequest)
+         continue;
+      if (retryRequest)
+      {
+         PLOGE << "Screenshot capture timed out. Requesting it again";
+      }
+      bool issued = false;
+      if (m_screenshotRenderTarget[i] != nullptr)
+      {
+         const ReadbackRequest request = RequestRenderTargetScreenshot(i);
+         if (request == ReadbackRequest::Failed)
+         {
+            failed.push_back(i);
+            continue;
+         }
+         issued = request == ReadbackRequest::Issued;
+      }
+#ifdef ENABLE_XR
+      else if (vrRenderTarget != nullptr && m_screenshotWindow[i] == m_outputWnd[0])
+      {
+         RequestVRScreenshot(vrRenderTarget, m_screenshotFilename[i]);
+         issued = true;
+      }
+#endif
+      else if (m_screenshotWindow[i] != nullptr && m_screenshotWindow[i]->GetBackBuffer() != nullptr)
+      {
+         bgfx::requestScreenShot(m_screenshotWindow[i]->GetBackBuffer()->GetCoreFrameBuffer(), PathToUTF8(m_screenshotFilename[i]).c_str());
+         issued = true;
+      }
+      if (!issued)
+         frameDelay = 1; // A readback ring slot is not free yet: retry on the next submitted frame
+      else
+      {
+         if (initialRequest)
+            m_lastIssuedScreenshotBatchId.store(m_screenshotBatchId[i], std::memory_order_release);
+         if (retryRequest)
+            frameDelay = -1;
+      }
+   }
+   for (auto it = failed.rbegin(); it != failed.rend(); ++it) // Last first: removing an output shifts the ones after it
+      FailScreenshotOutput(*it);
+}
+
+RenderDevice::ReadbackRequest RenderDevice::RequestRenderTargetScreenshot(size_t index)
+{
+   assert(index < m_screenshotRenderTarget.size() && index < m_screenshotTargetReadback.size());
+   RenderTarget* const target = m_screenshotRenderTarget[index];
+   if (target == nullptr || target->GetColorSampler()->GetCoreTexture(false).idx == bgfx::kInvalidHandle)
+   {
+      // Nothing to read back: fail the output, else its batch would wait forever (retried every 60 frames)
+      PLOGE << "Render-target screenshot requested for a target without a color texture";
+      return ReadbackRequest::Failed;
+   }
+   RenderTargetScreenshot& readback = m_screenshotTargetReadback[index];
+   if (readback.pending)
+      return ReadbackRequest::Issued; // A read for this output is already in flight
+   const int width = target->GetWidth();
+   const int height = target->GetHeight();
+   RenderTargetReadbackResource* resource = nullptr;
+   for (RenderTargetReadbackResource& candidate : m_renderTargetReadbackResources)
+      if (!candidate.inUse && candidate.target == target && candidate.width == width && candidate.height == height)
+      {
+         resource = &candidate;
+         break;
+      }
+   if (resource == nullptr)
+   {
+      // A ring slot is needed for each capture frame concurrently in flight for this output.
+      resource = &m_renderTargetReadbackResources.emplace_back();
+      resource->target = target;
+      resource->width = width;
+      resource->height = height;
+      resource->texture
+         = bgfx::createTexture2D(static_cast<uint16_t>(width), static_cast<uint16_t>(height), false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_BLIT_DST | BGFX_TEXTURE_READ_BACK);
+      resource->data.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+   }
+   if (resource->texture.idx == bgfx::kInvalidHandle)
+   {
+      PLOGE << "Failed to create render-target screenshot readback texture";
+      return ReadbackRequest::Retry;
+   }
+   resource->inUse = true;
+   NextView();
+   bgfx::TextureRegion src;
+   src.init(target->GetColorSampler()->GetCoreTexture(false), 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
+   src.mip = 0;
+   src.z = 0;
+   src.depth = 1;
+   bgfx::TextureRegion dst;
+   dst.init(resource->texture, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
+   dst.mip = 0;
+   dst.z = 0;
+   dst.depth = 1;
+   bgfx::blit(m_activeViewId, dst, src);
+   readback.filename = m_screenshotFilename[index];
+   readback.resource = resource;
+   readback.readyFrame = bgfx::read(dst, resource->data.data());
+   readback.pending = true;
+   return ReadbackRequest::Issued;
+}
+
+void RenderDevice::FailScreenshotOutput(size_t index)
+{
+   // Completed as a failed processing job: its batch ends (failed) in ProcessScreenshotCompletions
+   const uint32_t batchId = m_screenshotBatchId[index];
+   for (ScreenshotBatch& batch : m_screenshotBatches)
+      if (batch.id == batchId)
+      {
+         batch.outputsPending--;
+         batch.jobsPending++;
+         break;
+      }
+   {
+      std::lock_guard lock(m_screenshotCompletionMutex);
+      m_screenshotProcessCompletions.push_back({ m_screenshotFilename[index], batchId, false });
+   }
+   m_screenshotFilename.erase(m_screenshotFilename.begin() + index);
+   m_screenshotWindow.erase(m_screenshotWindow.begin() + index);
+   m_screenshotRenderTarget.erase(m_screenshotRenderTarget.begin() + index);
+   m_screenshotTargetReadback.erase(m_screenshotTargetReadback.begin() + index);
+   m_screenshotBatchId.erase(m_screenshotBatchId.begin() + index);
+   m_screenshotFrameDelay.erase(m_screenshotFrameDelay.begin() + index);
+}
+
+void RenderDevice::ProcessRenderTargetScreenshots()
+{
+   for (;;)
+   {
+      std::filesystem::path filename;
+      RenderTargetReadbackResource* resource = nullptr;
+      {
+         std::lock_guard lock(m_screenshotMutex);
+         for (RenderTargetScreenshot& readback : m_screenshotTargetReadback)
+         {
+            if (readback.pending && m_lastPresentFrameIdx >= readback.readyFrame)
+            {
+               filename = readback.filename;
+               resource = readback.resource;
+               readback.pending = false;
+               break;
+            }
+         }
+      }
+      if (resource == nullptr)
+         break;
+      const string path = PathToUTF8(filename);
+      // Texture readbacks come in the texture memory row order: bottom-up on OpenGL/GLES (window captures get their flag from BGFX)
+      OnScreenshotCaptured(path.c_str(), resource->width, resource->height, resource->width * 4, bgfx::TextureFormat::RGBA8, resource->data.data(),
+         static_cast<uint32_t>(resource->data.size()), bgfx::getCaps()->originBottomLeft);
+      resource->inUse = false; // Pixels were synchronously copied to the worker job above
+   }
+}
+
+void RenderDevice::DestroyRenderTargetScreenshotTextures()
+{
+   for (RenderTargetScreenshot& readback : m_screenshotTargetReadback)
+      readback.pending = false;
+   for (RenderTargetReadbackResource& resource : m_renderTargetReadbackResources)
+   {
+      if (resource.texture.idx != bgfx::kInvalidHandle)
+         bgfx::destroy(resource.texture);
+      resource.texture = BGFX_INVALID_HANDLE;
+      resource.inUse = false;
+   }
+}
+
+#endif
 
 float RenderDevice::GetVisualLatency() const
 {
@@ -2381,13 +3084,13 @@ unsigned int RenderDevice::GetTargetFrameLength() const
 
 float RenderDevice::GetPredictedDisplayDelay() const
 {
-   const uint64_t now = usec();
+   const uint64_t nowNs = SDL_GetTicksNS();
+   const uint64_t now = nowNs / 1000;
    if (g_pplayer->m_vrDevice)
    {
       // Use OpenXR display time prediction
-      const float nowS = (float)((double)now / 1000000.);
-      const float displayTimestamp = g_pplayer->m_vrDevice->GetPredictedDisplayTimestamp();
-      return nowS < displayTimestamp ? displayTimestamp - nowS : 0.f;
+      const int64_t delayNs = g_pplayer->m_vrDevice->GetPredictedDisplayTimestampNs() - static_cast<int64_t>(nowNs);
+      return delayNs > 0 ? static_cast<float>(static_cast<double>(delayNs) / 1000000000.) : 0.f;
    }
    else if (const uint64_t targetFrameLength = GetTargetFrameLength(); targetFrameLength == 0)
    {
@@ -2436,16 +3139,89 @@ void RenderDevice::WaitForVSync(const bool asynchronous)
          m_pD3DDeviceEx->WaitForVBlank(0);
       #endif
 #endif
-      m_vsyncCount++;
-      m_presentTimestampReference = usec();
+      m_presentTimestampReference = SDL_GetTicksNS() / 1000;
+      m_vsyncCount++; // Last: signals the vertical blank (and its timestamp) to the logic thread
    };
    if (asynchronous)
-      std::thread(lambda).detach(); // Reuse thread ? (we always at most one running at a time)
+   {
+      // The thread writes to this device after the vertical blank: it is counted so that the destructor waits for it (a thread
+      // still blocked in DwmFlush when play ends would otherwise write into the freed device)
+      m_pendingVSyncWaits++;
+      std::thread([this, lambda]()
+         {
+            lambda();
+            m_pendingVSyncWaits--; // Last access to this device
+         }).detach(); // Reuse thread ? (we always at most one running at a time)
+   }
    else
       lambda();
 }
 
 #if defined(ENABLE_BGFX)
+void RenderDevice::ConfigureUniformCacheBackend()
+{
+   switch (bgfx::getRendererType())
+   {
+   case bgfx::RendererType::Direct3D11:
+   case bgfx::RendererType::Direct3D12:
+   case bgfx::RendererType::Vulkan:
+   case bgfx::RendererType::OpenGL:
+   case bgfx::RendererType::OpenGLES:
+   case bgfx::RendererType::WebGPU: m_uniformCacheMode = BGFXUniformCacheMode::PerFrameConservative; break;
+   case bgfx::RendererType::Metal: m_uniformCacheMode = BGFXUniformCacheMode::MetalAlwaysCommit; break;
+   default: m_uniformCacheMode = BGFXUniformCacheMode::Disabled; break;
+   }
+   InvalidateUniformCache();
+}
+
+void RenderDevice::InvalidateUniformCache()
+{
+   m_uniformCacheGeneration++;
+   if (m_uniformCacheGeneration == 0)
+      m_uniformCacheGeneration = 1;
+}
+
+bool RenderDevice::TrySkipUniformUpload(bgfx::UniformHandle handle, uint64_t revision, const uint8_t* data, size_t size)
+{
+   if (!IsUniformCacheEnabled() || !bgfx::isValid(handle) || handle.idx >= m_uniformCache.size())
+      return false;
+
+   UniformCacheEntry& entry = m_uniformCache[handle.idx];
+   if (entry.generation != m_uniformCacheGeneration || entry.bytes.size() != size)
+      return false;
+
+   if (revision != 0 && entry.revision == revision)
+   {
+      m_curUniformCacheFastHits++;
+      m_curUniformCacheSkippedBytes += static_cast<unsigned int>(size);
+      return true;
+   }
+
+   if (memcmp(entry.bytes.data(), data, size) == 0)
+   {
+      if (revision != 0)
+         entry.revision = revision; // Same bytes reached through another lineage: subsequent draws can use the integer fast path
+      m_curUniformCacheShadowHits++;
+      m_curUniformCacheSkippedBytes += static_cast<unsigned int>(size);
+      return true;
+   }
+   return false;
+}
+
+void RenderDevice::CommitUniformUpload(bgfx::UniformHandle handle, uint64_t revision, const uint8_t* data, size_t size)
+{
+   if (!IsUniformCacheEnabled() || !bgfx::isValid(handle))
+      return;
+   if (handle.idx >= m_uniformCache.size())
+      m_uniformCache.resize(static_cast<size_t>(handle.idx) + 1);
+
+   UniformCacheEntry& entry = m_uniformCache[handle.idx];
+   entry.revision = revision;
+   entry.generation = m_uniformCacheGeneration;
+   entry.bytes.assign(data, data + size);
+   m_curUniformCacheUploads++;
+}
+
 void RenderDevice::NextView()
 {
    if (m_activeViewId == bgfx::getCaps()->limits.maxViews - 1)
@@ -2454,6 +3230,7 @@ void RenderDevice::NextView()
       // Flush the views encoded so far, then keep on recording the remaining passes with fresh view ids.
       // Do not re-enter SubmitRenderFrame/RenderFrame::Execute here as we may be called from inside it.
       bgfx::frame(BGFX_FRAME_FLUSH);
+      InvalidateUniformCache();
       ResetActiveView();
    }
    m_activeViewId++;
@@ -2498,6 +3275,7 @@ void RenderDevice::SubmitAndFlipFrame(bool present)
       m_pendingTextureUploads.insert(m_pendingTextureUploads.end(), pendingUploads.begin(), pendingUploads.end());
    }
    const uint32_t frameIdx = bgfx::frame(present ? BGFX_FRAME_NONE : BGFX_FRAME_FLUSH);
+   InvalidateUniformCache();
    m_texMan.OnFrameStats(bgfx::getStats());
    if (present)
       m_lastPresentFrameIdx = frameIdx;
@@ -2533,26 +3311,36 @@ void RenderDevice::Flip()
    m_curTextureUpdates = 0;
    m_frameLockCalls = m_curLockCalls;
    m_curLockCalls = 0;
+#if defined(ENABLE_BGFX)
+   m_frameUniformCacheFastHits = m_curUniformCacheFastHits;
+   m_curUniformCacheFastHits = 0;
+   m_frameUniformCacheShadowHits = m_curUniformCacheShadowHits;
+   m_curUniformCacheShadowHits = 0;
+   m_frameUniformCacheUploads = m_curUniformCacheUploads;
+   m_curUniformCacheUploads = 0;
+   m_frameUniformCacheSkippedBytes = m_curUniformCacheSkippedBytes;
+   m_curUniformCacheSkippedBytes = 0;
+#endif
 
    // Schedule frame presentation (non blocking call, simply queueing the present command in the driver's render queue with a schedule for execution)
-   #if defined(ENABLE_BGFX)
+#if defined(ENABLE_BGFX)
    SubmitAndFlipFrame(true);
 
-   #elif defined(ENABLE_OPENGL)
+#elif defined(ENABLE_OPENGL)
    SDL_GL_SwapWindow(m_outputWnd[0]->GetCore());
    if (!m_isVR)
-      g_pplayer->m_logicProfiler.OnPresented(usec());
+      g_pplayer->m_logicProfiler.OnPresented(SDL_GetTicksNS() / 1000);
    if (m_screenshotFrameDelay > 0)
       CaptureGLScreenshot();
 
-   #elif defined(ENABLE_DX9)
+#elif defined(ENABLE_DX9)
    CHECKD3D(m_pD3DDevice->Present(nullptr, nullptr, nullptr, nullptr));
    if (!m_isVR)
-      g_pplayer->m_logicProfiler.OnPresented(usec());
+      g_pplayer->m_logicProfiler.OnPresented(SDL_GetTicksNS() / 1000);
    if (m_screenshotFrameDelay > 0)
       CaptureDX9Screenshot();
 
-   #endif
+#endif
 }
 
 void RenderDevice::UploadAndSetSMAATextures()
@@ -2669,7 +3457,11 @@ void RenderDevice::UploadTextures(const vector<std::pair<ITexManCacheable*, bool
       while (m_framePending || !m_frameMutex.try_lock())
       {
          g_pplayer->ProcessOSMessages();
+#ifdef __EMSCRIPTEN__
+         emscripten_sleep(0);
+#else
          Sleep(0);
+#endif
       }
       {
          std::lock_guard lock(m_pendingTextureUploadsMutex);
@@ -2861,13 +3653,14 @@ void RenderDevice::CopyRenderAndShaderStates(const bool copyTo, RenderDeviceStat
       m_stereoShader->m_state->CopyTo(copyTo, state.m_stereoShaderState);
 }
 
-void RenderDevice::SetClipPlane(const vec4 &plane)
+void RenderDevice::SetClipPlane(const vec4 &plane, [[maybe_unused]] const Matrix3D &modelViewProj)
 {
 #if defined(__OPENGLES__)
    // FIXME GLES implement (or use BGFX OpenGL ES implementation)
    return;
 #elif defined(ENABLE_BGFX)
-   //m_DMDShader->SetVector(ShaderUniform::clip_plane, &plane); // FIXME
+   if (m_DMDShader->HasUniform(ShaderUniform::clip_plane)) // Used by the world space (in scene) display techniques
+      m_DMDShader->SetVector(ShaderUniform::clip_plane, &plane);
    m_basicShader->SetVector(ShaderUniform::clip_plane, &plane);
    m_lightShader->SetVector(ShaderUniform::clip_plane, &plane);
    m_flasherShader->SetVector(ShaderUniform::clip_plane, &plane);
@@ -2879,15 +3672,19 @@ void RenderDevice::SetClipPlane(const vec4 &plane)
    m_flasherShader->SetVector(ShaderUniform::clip_plane, &plane);
    m_ballShader->SetVector(ShaderUniform::clip_plane, &plane);
 #elif defined(ENABLE_DX9)
-   // FIXME DX9 shouldn't we set the Model matrix to identity first ?
-   Matrix3D mT = g_pplayer->m_renderer->GetMVP().GetModelViewProj(0); // = world * view * proj
+   // DX9 clip planes are expressed in clip space: transform the plane by the inverse transpose of the model view projection (reflection,
+   // jitter and flip included). RenderView::ApplyClipPlane calls this again after each change of these transforms. The model is identity
+   // after a space switch, so parts drawn with an object transform are still clipped in the coordinates of their reference space.
+   Matrix3D mT = modelViewProj; // = world * reflected view * proj
    mT.Invert();
    mT.Transpose();
    const D3DXMATRIX m(mT);
    D3DXPLANE clipSpacePlane;
-   const D3DXPLANE dxplane(-plane.x, -plane.y, -plane.z, -plane.w);
+   const D3DXPLANE dxplane(plane.x, plane.y, plane.z, plane.w);
    D3DXPlaneTransform(&clipSpacePlane, &dxplane, &m);
-   GetCoreDevice()->SetClipPlane(0, clipSpacePlane);
+   // Not set on the device here: draws are executed later, with the frame, and each probe and space switch records its own plane.
+   // Each draw command captures the recorded plane and sets it when executed (see RenderCommand::Execute).
+   m_recordedClipPlane = vec4(clipSpacePlane.a, clipSpacePlane.b, clipSpacePlane.c, clipSpacePlane.d);
    // The ball impostor cannot rely on the hardware clip plane (which is evaluated at the impostor quad depth, not at the
    // analytic surface depth), so it receives the plane and performs the clip test in its fragment shader
    m_ballShader->SetVector(ShaderUniform::clip_plane, &plane);
@@ -2914,7 +3711,11 @@ void RenderDevice::SubmitRenderFrame()
       while (m_framePending || !m_frameMutex.try_lock())
       {
          g_pplayer->ProcessOSMessages();
+#ifdef __EMSCRIPTEN__
+         emscripten_sleep(0);
+#else
          Sleep(0);
+#endif
       }
       return;
    }
@@ -2924,7 +3725,7 @@ void RenderDevice::SubmitRenderFrame()
    const bool rendered = m_renderFrame->Execute(m_logNextFrame);
    if (rendered)
       m_logNextFrame = false;
-   m_lastPresentFrameTick = usec();
+   m_lastPresentFrameTick = SDL_GetTicksNS() / 1000;
 }
 
 void RenderDevice::DiscardRenderFrame()
@@ -2958,6 +3759,14 @@ void RenderDevice::SetRenderTarget(const string& name, RenderTarget* rt, const b
       }
       rt->m_lastRenderPass = m_currentPass;
    }
+}
+
+bool RenderDevice::ResumePass(RenderPass* const pass)
+{
+   if (pass == nullptr || pass->m_rt->m_lastRenderPass != pass)
+      return false;
+   m_currentPass = pass;
+   return true;
 }
 
 void RenderDevice::AddRenderTargetDependency(RenderTarget* rt, const bool needDepth)
@@ -3023,7 +3832,13 @@ void RenderDevice::DrawFullscreenTexturedQuad(Shader* shader)
 {
    assert(shader == m_FBShader || shader == m_stereoShader); // FrameBuffer/Stereo shaders are the only ones using Position/Texture vertex format
    static constexpr Vertex3Ds pos { 0.f, 0.f, 0.f };
+   // A fullscreen pass is 2D: the clip plane a reflection probe enables (as the default state of its passes) must not apply to it.
+   // Under DX9 the clip plane is fixed function, applied to every draw, and would clip the quad, which is given in clip space
+   // (other backends only clip in the scene shaders)
+   const RenderState::RenderStateValue clipPlane = m_renderstate.GetRenderState(RenderState::CLIPPLANEENABLE);
+   m_renderstate.SetRenderState(RenderState::CLIPPLANEENABLE, RenderState::RS_FALSE);
    DrawMesh(shader, false, pos, 0.f, m_quadMeshBuffer, TRIANGLESTRIP, 0, 4);
+   m_renderstate.SetRenderState(RenderState::CLIPPLANEENABLE, clipPlane);
 }
 
 void RenderDevice::DrawMesh(Shader* shader, const bool isTranparentPass, const Vertex3Ds& center, const float depthBias, std::shared_ptr<MeshBuffer> mb, const PrimitiveTypes type, const uint32_t startIndex, const uint32_t indexCount)
@@ -3050,11 +3865,11 @@ void RenderDevice::DrawMesh(Shader* shader, const bool isTranparentPass, const V
 }
 
 #if defined(ENABLE_BGFX)
-void RenderDevice::DrawTransientMesh(Shader* shader, const bool isTransparentPass, const float depth, std::shared_ptr<UIListGeometry> geo, std::shared_ptr<MeshBuffer> mb,
+void RenderDevice::DrawTransientMesh(Shader* shader, const bool isTransparentPass, const float depth, std::shared_ptr<UIListGeometry> geo,
    const PrimitiveTypes type, const uint32_t startIndex, const uint32_t indexCount)
 {
    RenderCommand* cmd = m_renderFrame->NewCommand();
-   cmd->SetDrawTransientMesh(shader, std::move(geo), std::move(mb), type, startIndex, indexCount, isTransparentPass, depth);
+   cmd->SetDrawTransientMesh(shader, std::move(geo), type, startIndex, indexCount, isTransparentPass, depth);
    cmd->m_dependency = m_nextRenderCommandDependency;
    m_nextRenderCommandDependency = nullptr;
    m_currentPass->Submit(cmd);

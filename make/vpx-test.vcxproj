@@ -51,20 +51,26 @@
     </ClCompile>
     <ClCompile Include="../../tests/vpx-test.cpp" />
     <ClCompile Include="../../tests/audio/test-audioplayer.cpp" />
+    <ClCompile Include="../../tests/core/test-appcommands.cpp" />
+    <ClCompile Include="../../tests/core/test-capturespec.cpp" />
     <ClCompile Include="../../tests/core/test-def.cpp" />
     <ClCompile Include="../../tests/core/test-editablereg.cpp" />
     <ClCompile Include="../../tests/core/test-filelocator.cpp" />
     <ClCompile Include="../../tests/core/test-layeredinipropertystore.cpp" />
     <ClCompile Include="../../tests/core/test-pinundo.cpp" />
+    <ClCompile Include="../../tests/core/test-player.cpp" />
     <ClCompile Include="../../tests/core/test-propertydef.cpp" />
     <ClCompile Include="../../tests/core/test-propertyregistry.cpp" />
     <ClCompile Include="../../tests/core/test-settings.cpp" />
+    <ClCompile Include="../../tests/core/test-startupwizard.cpp" />
+    <ClCompile Include="../../tests/core/test-tablecatalog.cpp" />
     <ClCompile Include="../../tests/core/test-tabledb.cpp" />
     <ClCompile Include="../../tests/input/test-buttonmapping.cpp" />
     <ClCompile Include="../../tests/input/test-inputaction.cpp" />
     <ClCompile Include="../../tests/input/test-plunger-kalman.cpp" />
     <ClCompile Include="../../tests/input/test-scancodes.cpp" />
     <ClCompile Include="../../tests/input/test-sensormapping.cpp" />
+    <ClCompile Include="../../tests/misc/test-bc6h.cpp" />
     <ClCompile Include="../../tests/misc/test-collection.cpp" />
     <ClCompile Include="../../tests/misc/test-color.cpp" />
     <ClCompile Include="../../tests/misc/test-envmap-precalc.cpp" />
@@ -101,12 +107,17 @@
     <ClCompile Include="../../tests/physics/test-ball-spin.cpp" />
     <ClCompile Include="../../tests/physics/test-cabinet.cpp" />
     <ClCompile Include="../../tests/physics/test-collide.cpp" />
+    <ClCompile Include="../../tests/physics/test-flipper-zero-stop.cpp" />
+    <ClCompile Include="../../tests/physics/test-gate-physics.cpp" />
     <ClCompile Include="../../tests/physics/test-hittimer.cpp" />
     <ClCompile Include="../../tests/physics/test-motion-kalman.cpp" />
     <ClCompile Include="../../tests/physics/test-physics-defects.cpp" />
     <ClCompile Include="../../tests/physics/test-physics-engine.cpp" />
     <ClCompile Include="../../tests/physics/test-physics-profile.cpp" />
+    <ClCompile Include="../../tests/physics/test-physics-profile-migration.cpp" />
     <ClCompile Include="../../tests/physics/test-quadtree.cpp" />
+    <ClCompile Include="../../tests/physics/test-script-physics.cpp" />
+    <ClCompile Include="../../tests/physics/test-spinner-physics.cpp" />
     <ClCompile Include="../../tests/plugins/alphadmd/test-alphanumeric.cpp" />
     <ClCompile Include="../../tests/plugins/b2s/test-b2s-datamodel.cpp" />
     <ClCompile Include="../../tests/plugins/colorization/test-colorization.cpp" />
@@ -116,14 +127,27 @@
     <ClCompile Include="../../tests/plugins/plugins/test-resuriresolver.cpp" />
     <ClCompile Include="../../tests/plugins/upscaledmd/test-upscalers.cpp" />
     <ClCompile Include="../../tests/render/test-base-render.cpp" />
+    <ClCompile Include="../../tests/render/test-ball-lights-render.cpp" />
+    <ClCompile Include="../../tests/render/test-envmap-render.cpp" />
     <ClCompile Include="../../tests/render/test-mirror-render.cpp" />
     <ClCompile Include="../../tests/render/test-multiview-render.cpp" />
     <ClCompile Include="../../tests/render/test-normalmap-render.cpp" />
     <ClCompile Include="../../tests/render/test-renderframe.cpp" />
+    <ClCompile Include="../../tests/render/test-table-switch.cpp" />
+    <ClCompile Include="../../tests/render/test-viewsetup.cpp" />
     <ClCompile Include="../../tests/render/test-vr-spaces.cpp" />
     <ClCompile Include="../../tests/render/test-window.cpp" />
+    <ClCompile Include="../../tests/ui/test-arc.cpp" />
     <ClCompile Include="../../tests/ui/test-arealayout.cpp" />
+    <ClCompile Include="../../tests/ui/test-bevel.cpp" />
+    <ClCompile Include="../../tests/ui/test-frontendmedia.cpp" />
+    <ClCompile Include="../../tests/ui/test-frontendjukebox.cpp" />
+    <ClCompile Include="../../tests/ui/test-frontendnavview.cpp" />
+    <ClCompile Include="../../tests/ui/test-frontendtheme.cpp" />
+    <ClCompile Include="../../tests/ui/test-imguihelpers.cpp" />
     <ClCompile Include="../../tests/ui/test-referenceimage.cpp" />
+    <ClCompile Include="../../tests/ui/test-scriptanalysis.cpp" />
+    <ClCompile Include="../../tests/ui/test-wallcircle.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="../../tests/physics/physics-harness.h" />
@@ -155,6 +179,10 @@
     <ContentWithTargetPath Include="$(SolutionDir)/../../third-party/runtime-libs/windows-x86/vni.dll" Condition="'$(Platform)'=='Win32'">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>%(Filename)%(Extension)</TargetPath>
+    </ContentWithTargetPath>
+    <ContentWithTargetPath Include="$(SolutionDir)/../../tests/assets/ballrelease.ogg">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <TargetPath>test-assets/%(Filename)%(Extension)</TargetPath>
     </ContentWithTargetPath>
     <ContentWithTargetPath Include="$(SolutionDir)/../../tests/assets/test000-default-table.vpx">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

@@ -33,7 +33,7 @@ void RendererInspectionModal::Render()
    {
       // The inspected view is driven by the user camera while this dialog is open: release the
       // override when it is not, so the primary view goes back to the table camera
-      m_editor.m_renderer->GetPrimaryView()->m_customViewProj = false;
+      m_editor.m_renderer->GetPrimaryView()->ClearViewProj();
       return;
    }
 
@@ -148,7 +148,8 @@ void RendererInspectionModal::Render()
       else
       {
          const float halfW = vp->m_camDistance * aspect, halfH = vp->m_camDistance;
-         proj = Matrix3D::MatrixOrthoOffCenterRH(-halfW, halfW, -halfH, halfH, 0.5f, -50000.f);
+         const float zExtent = max(50000.f, vp->m_camDistance * 4.f); // Same clip volume as the pane's ortho projection
+         proj = Matrix3D::MatrixOrthoOffCenterRH(-halfW, halfW, -halfH, halfH, zExtent, -zExtent);
       }
       m_editor.m_renderer->GetPrimaryView()->SetViewProj(RH2LH * vp->m_camView * YAxis, YAxis * proj);
    }
@@ -158,7 +159,7 @@ void RendererInspectionModal::Render()
    {
       m_passSelection = IF_FPS;
       m_editor.m_player->m_infoMode = IF_FPS;
-      m_editor.m_renderer->GetPrimaryView()->m_customViewProj = false;
+      m_editor.m_renderer->GetPrimaryView()->ClearViewProj();
    }
 }
 

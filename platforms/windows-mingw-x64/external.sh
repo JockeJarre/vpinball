@@ -24,6 +24,7 @@ echo "  LIBVNI_SHA: ${LIBVNI_SHA}"
 echo "  LIBALTSOUND_SHA: ${LIBALTSOUND_SHA}"
 echo "  LIBDOF_SHA: ${LIBDOF_SHA}"
 echo "  FFMPEG_SHA: ${FFMPEG_SHA}"
+echo "  X264_SHA: ${X264_SHA}"
 echo "  LIBWINEVBS_SHA: ${LIBWINEVBS_SHA}"
 echo "  LIBBACKTRACE_SHA: ${LIBBACKTRACE_SHA}"
 echo "  LIBMYSOFA_SHA: ${LIBMYSOFA_SHA}"
@@ -159,7 +160,7 @@ if [ "${BGFX_EXPECTED_SHA}" != "${BGFX_FOUND_SHA}" ]; then
 
    curl -sL https://github.com/bkaradzic/bgfx.cmake/releases/download/v${BGFX_CMAKE_VERSION}/bgfx.cmake.v${BGFX_CMAKE_VERSION}.tar.gz -o bgfx.cmake.v${BGFX_CMAKE_VERSION}.tar.gz
    tar xzf bgfx.cmake.v${BGFX_CMAKE_VERSION}.tar.gz
-   curl -sL https://github.com/vbousquet/bgfx/archive/${BGFX_PATCH_SHA}.tar.gz -o bgfx-${BGFX_PATCH_SHA}.tar.gz
+   curl -sL https://github.com/vpinball/bgfx/archive/${BGFX_PATCH_SHA}.tar.gz -o bgfx-${BGFX_PATCH_SHA}.tar.gz
    tar xzf bgfx-${BGFX_PATCH_SHA}.tar.gz
    cd bgfx.cmake
    rm -rf bgfx
@@ -535,10 +536,48 @@ if [ "${LIBWINEVBS_EXPECTED_SHA}" != "${LIBWINEVBS_FOUND_SHA}" ]; then
 fi
 
 #
+# build x264
+#
+
+# x264 is statically linked into the FFmpeg binaries to provide in-process H.264 encoding
+X264_EXPECTED_SHA="${X264_SHA}_002"
+X264_FOUND_SHA="$([ -f x264/cache.txt ] && cat x264/cache.txt || echo "")"
+
+if [ "${X264_EXPECTED_SHA}" != "${X264_FOUND_SHA}" ]; then
+   echo "Building x264. Expected: ${X264_EXPECTED_SHA}, Found: ${X264_FOUND_SHA}"
+
+   rm -rf x264
+   mkdir x264
+   cd x264
+
+   curl -sL https://code.videolan.org/videolan/x264/-/archive/${X264_SHA}/x264-${X264_SHA}.tar.gz -o x264-${X264_SHA}.tar.gz
+   tar xzf x264-${X264_SHA}.tar.gz
+   mv x264-${X264_SHA} x264
+   cd x264
+   ./configure \
+      --prefix="$(pwd)/../install" \
+      --enable-static \
+      --enable-pic \
+      --disable-cli \
+      --disable-opencl
+   make -j${NUM_PROCS}
+   make install
+   cd ..
+
+   echo "$X264_EXPECTED_SHA" > cache.txt
+
+   cd ..
+fi
+
+#
 # build ffmpeg
 #
 
-FFMPEG_EXPECTED_SHA="${FFMPEG_SHA}_001"
+# Local media decoding and H.264/F4V capture encoding only: no network (protocols, TLS). Library autodetection is off, so
+# what happens to be installed on the build machine is never linked in (libcurl was, with FFmpeg 9.1)
+# Windows: native threads, and the MinGW runtime (libgcc, winpthread) and zlib linked statically, so the DLLs only
+# depend on system DLLs
+FFMPEG_EXPECTED_SHA="${FFMPEG_SHA}_${X264_SHA}_005"
 FFMPEG_FOUND_SHA="$([ -f ffmpeg/cache.txt ] && cat ffmpeg/cache.txt || echo "")"
 
 if [ "${FFMPEG_EXPECTED_SHA}" != "${FFMPEG_FOUND_SHA}" ]; then
@@ -552,14 +591,26 @@ if [ "${FFMPEG_EXPECTED_SHA}" != "${FFMPEG_FOUND_SHA}" ]; then
    tar xzf FFmpeg-${FFMPEG_SHA}.tar.gz
    mv FFmpeg-${FFMPEG_SHA} ffmpeg
    cd ffmpeg
-   ./configure \
+   PKG_CONFIG_PATH="$(pwd)/../../x264/install/lib/pkgconfig" ./configure \
       --enable-shared \
       --disable-static \
       --disable-programs \
+      --disable-autodetect \
+      --enable-zlib \
+      --enable-gpl \
+      --enable-version3 \
+      --enable-libx264 \
+      --enable-w32threads \
+      --disable-network \
+      --disable-encoders \
+      --enable-encoder=libx264 \
+      --disable-muxers \
+      --enable-muxer=f4v \
       --disable-doc \
       --disable-debug \
       --disable-avdevice \
       --disable-avfilter \
+      --extra-ldflags="-static" \
       --arch="x86_64" \
       --build-suffix=64
    make -j${NUM_PROCS}
@@ -619,9 +670,11 @@ if [ "${ZLIB_EXPECTED_SHA}" != "${ZLIB_FOUND_SHA}" ]; then
    tar xzf zlib-${ZLIB_SHA}.tar.gz
    mv zlib-${ZLIB_SHA} zlib
    cd zlib
+   sed -i.bak '/set(CMAKE_DEBUG_POSTFIX "d")/d' CMakeLists.txt
    cmake \
       -DBUILD_SHARED_LIBS=OFF \
-      -DZLIB_BUILD_EXAMPLES=OFF \
+      -DZLIB_BUILD_SHARED=OFF \
+      -DZLIB_BUILD_TESTING=OFF \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
       -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
       -B build
@@ -728,7 +781,7 @@ if [ "${LIBMYSOFA_EXPECTED_SHA}" != "${LIBMYSOFA_FOUND_SHA}" ]; then
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
       -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
       -DZLIB_INCLUDE_DIR="$PWD/../../zlib/zlib" \
-      -DZLIB_LIBRARY="$PWD/../../zlib/zlib/build/libzlibstatic.a" \
+      -DZLIB_LIBRARY="$PWD/../../zlib/zlib/build/libzs.a" \
       -B build
    cmake --build build -- -j${NUM_PROCS}
    cp build/src/mysofa_export.h src/hrtf
@@ -877,7 +930,7 @@ for LIB in avcodec avformat avutil swresample swscale; do
 done
 
 UCRT64_BIN="${MINGW_PREFIX}/bin"
-cp "${UCRT64_BIN}/zlib1.dll" ../../../third-party/runtime-libs/windows-mingw-x64
+cp "${UCRT64_BIN}/libz-1.dll" ../../../third-party/runtime-libs/windows-mingw-x64
 cp "${UCRT64_BIN}/libiconv-2.dll" ../../../third-party/runtime-libs/windows-mingw-x64
 cp "${UCRT64_BIN}/libwinpthread-1.dll" ../../../third-party/runtime-libs/windows-mingw-x64
 cp "${UCRT64_BIN}/liblzma-5.dll" ../../../third-party/runtime-libs/windows-mingw-x64
@@ -890,7 +943,7 @@ cp libbacktrace/libbacktrace/.libs/libbacktrace.a ../../../third-party/build-lib
 cp libbacktrace/libbacktrace/backtrace.h ../../../third-party/include
 cp libbacktrace/libbacktrace/backtrace-supported.h ../../../third-party/include
 
-cp zlib/zlib/build/libzlibstatic.a ../../../third-party/build-libs/windows-mingw-x64/libz.a
+cp zlib/zlib/build/libzs.a ../../../third-party/build-libs/windows-mingw-x64/libz.a
 
 cp libmysofa/libmysofa/build/src/libmysofa.a ../../../third-party/build-libs/windows-mingw-x64
 cp libmysofa/libmysofa/src/hrtf/mysofa.h ../../../third-party/include

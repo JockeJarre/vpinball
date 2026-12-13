@@ -53,6 +53,8 @@ public:
    ~WinEditor() override;
 
    void ShowSubDialog(CDialog& dlg, const bool show);
+   // Asks for a file for 'Save As' or a table never saved. Returns false if cancelled or failed (failures are reported)
+   bool SaveTable(CComObject<PinTable> *const table, const bool saveAs);
 
 private:
    void ShowSearchSelect();
@@ -88,8 +90,8 @@ public:
    // Editor of the given table, nullptr if the table is not open in an editor
    class PinTableWnd* GetTableEditor(const PinTable* table) const;
    CComObject<PinTable>* GetActiveTable();
-   bool LoadFile(const bool updateEditor);
-   void LoadFileName(const std::filesystem::path& filename, const bool updateEditor);
+   bool LoadFile();
+   void LoadFileName(const std::filesystem::path& filename);
 
    void DoPlay(const int playMode);
 
@@ -177,7 +179,6 @@ public:
    vector<PinTableWnd*> m_vtable;
    CComObject<PinTable> *m_ptableActive = nullptr;
 
-   bool m_table_played_via_SelectTableOnStart = false;
 
 //    HWND m_hwndToolbarMain;
    HWND m_hwndStatusBar;
@@ -202,11 +203,6 @@ public:
    COLORREF m_backgroundColor;
    COLORREF m_fillColor;
    Vertex2D m_mouseCursorPosition;
-
-   HBITMAP m_hbmInPlayMode;
-
-   bool m_open_minimized = false;
-   bool m_disable_pause_menu = false;
 
 protected:
    void PreCreate(CREATESTRUCT& cs) override;

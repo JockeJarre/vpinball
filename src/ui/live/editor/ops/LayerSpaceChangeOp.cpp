@@ -8,6 +8,7 @@
 #include "physics/PhysicsEngine.h"
 #include "renderer/Renderer.h"
 #include "ui/live/EditorUI.h"
+#include "ui/live/ImGuiHelpers.h"
 #include "ui/live/editor/parts/EditorUIPartRegistry.h"
 
 namespace VPX::EditorUI
@@ -15,7 +16,7 @@ namespace VPX::EditorUI
 
 namespace
 {
-   const char *const spaceNames[] = { "Playfield", "Cabinet", "Cabinet Feet", "Room", "Inherit" };
+   const char *const spaceNames[] = { "Inherit", "Playfield", "Room" };
 
    // Decompose a transform into the position/scale/rotation components used by the parts'
    // SetTransform, as EditorUI::SetSelectionTransform does but keeping mirroring: a mirrored
@@ -66,12 +67,6 @@ namespace
       return true;
    }
 
-   // Same space transforms as the editor renderer (see RenderView::SetSpaceReference): the playfield
-   // is the reference space, all the other spaces share the default playfield to cabinet transform
-   Matrix3D SpaceTransform(const PinTable *table, const PartGroupData::SpaceReference space)
-   {
-      return space == PartGroupData::SpaceReference::SR_PLAYFIELD ? Matrix3D::MatrixIdentity() : table->GetDefaultPlayfieldToCabMatrix();
-   }
 }
 
 // Descendants of the given group whose stored coordinates are expressed in the group's resolved
@@ -88,7 +83,7 @@ vector<IEditable *> LayerSpaceChangeOp::SpaceChildren(const PartGroup *group)
             children.push_back(part);
             break;
          }
-         if (parent->m_d.m_spaceReference != PartGroupData::SpaceReference::SR_INHERIT)
+         if (parent->m_d.m_spaceReference != PartGroupData::SpaceReference::Inherit)
             break;
       }
    return children;
@@ -155,12 +150,17 @@ void LayerSpaceChangeOp::Apply(const Change &change)
    }
 
    // Re-expression of the transforms stored in a space different from the destination's
-   const Matrix3D toNew = Matrix3D::MatrixInverse(SpaceTransform(table, change.newSpace));
+   // TODO the live layout includes the VR session's adjustments (custom lockbar width/height, seated tilt): converting with
+   // it during a VR session bakes the user's calibration into the stored coordinates (also in Request and RequestMove).
+   // Converting with the authored layout instead keeps the table data clean, but the converted parts then visibly move in
+   // that session.
+   const SceneLayout &sceneLayout = table->GetSceneLayout();
+   const Matrix3D toNew = Matrix3D::MatrixInverse(sceneLayout.GetSpaceToPlayfieldTransform(change.newSpace).m_transform);
    const auto convert = [&](const Conversion &conversion)
    {
       IEditable *const editable = conversion.editable;
       mark(editable);
-      const Matrix3D delta = SpaceTransform(table, conversion.fromSpace) * toNew;
+      const Matrix3D delta = sceneLayout.GetSpaceToPlayfieldTransform(conversion.fromSpace).m_transform * toNew;
       if (editable->GetItemType() == eItemPartGroup)
       {
          PartGroup *const sub = static_cast<PartGroup *>(editable);
@@ -186,19 +186,19 @@ void LayerSpaceChangeOp::Apply(const Change &change)
 
 void LayerSpaceChangeOp::Request(PartGroup *const group, const PartGroupData::SpaceReference space)
 {
-   // Resolve the requested space (SR_INHERIT resolves against the parent chain): when the resolved
+   // Resolve the requested space (Inherit resolves against the parent chain): when the resolved
    // space does not change, the children are unaffected and only the reference field is written
    const PartGroupData::SpaceReference oldSpace = group->GetReferenceSpace();
-   const PartGroupData::SpaceReference newSpace = space == PartGroupData::SpaceReference::SR_INHERIT
-      ? (group->GetPartGroup() != nullptr ? group->GetPartGroup()->GetReferenceSpace() : PartGroupData::SpaceReference::SR_PLAYFIELD)
-      : space;
+   const PartGroupData::SpaceReference newSpace
+      = space == PartGroupData::SpaceReference::Inherit ? (group->GetPartGroup() != nullptr ? group->GetPartGroup()->GetReferenceSpace() : PartGroupData::SpaceReference::Playfield) : space;
    if (newSpace == oldSpace)
    {
       group->m_d.m_spaceReference = space;
       return;
    }
 
-   const Matrix3D delta = SpaceTransform(group->GetPTable(), oldSpace) * Matrix3D::MatrixInverse(SpaceTransform(group->GetPTable(), newSpace));
+   const SceneLayout &sceneLayout = group->GetPTable()->GetSceneLayout();
+   const Matrix3D delta = sceneLayout.GetSpaceToPlayfieldTransform(oldSpace).m_transform * Matrix3D::MatrixInverse(sceneLayout.GetSpaceToPlayfieldTransform(newSpace).m_transform);
    Change change;
    change.group = group;
    change.space = space;
@@ -241,10 +241,11 @@ bool LayerSpaceChangeOp::RequestMove(const vector<IEditable *> &moved, PartGroup
    Change change;
    change.target = target;
    change.moved = moved;
-   change.newSpace = target != nullptr ? target->GetReferenceSpace() : PartGroupData::SpaceReference::SR_PLAYFIELD;
+   change.newSpace = target != nullptr ? target->GetReferenceSpace() : PartGroupData::SpaceReference::Playfield;
 
    PinTable *const table = target != nullptr ? target->GetPTable() : moved.front()->GetPTable();
-   const Matrix3D toNew = Matrix3D::MatrixInverse(SpaceTransform(table, change.newSpace));
+   const SceneLayout &sceneLayout = table->GetSceneLayout();
+   const Matrix3D toNew = Matrix3D::MatrixInverse(sceneLayout.GetSpaceToPlayfieldTransform(change.newSpace).m_transform);
    vector<std::shared_ptr<EditorUIPart>> tempParts; // Keeps the UI parts of the dry run alive
    vector<IEditable *> converted; // Already queued for conversion (a moved part also lists its inheriting children)
    const auto queue = [&](IEditable *const editable, const PartGroupData::SpaceReference from)
@@ -258,7 +259,7 @@ bool LayerSpaceChangeOp::RequestMove(const vector<IEditable *> &moved, PartGroup
          if (const std::shared_ptr<EditorUIPart> &uiPart = FindUIPart(editable))
          {
             tempParts.push_back(uiPart);
-            const Matrix3D delta = SpaceTransform(table, from) * toNew;
+            const Matrix3D delta = sceneLayout.GetSpaceToPlayfieldTransform(from).m_transform * toNew;
             (TransformForSpace(*uiPart, delta, false) ? change.parts : change.approximated).push_back({ editable, from });
          }
    };
@@ -266,13 +267,13 @@ bool LayerSpaceChangeOp::RequestMove(const vector<IEditable *> &moved, PartGroup
    {
       // The space a transform is expressed in is the resolved space of the part's parent group
       const PartGroup *const parent = editable->GetPartGroup();
-      const PartGroupData::SpaceReference from = parent != nullptr ? parent->GetReferenceSpace() : PartGroupData::SpaceReference::SR_PLAYFIELD;
+      const PartGroupData::SpaceReference from = parent != nullptr ? parent->GetReferenceSpace() : PartGroupData::SpaceReference::Playfield;
       if (from == change.newSpace)
          continue;
       queue(editable, from);
       // The children of a space-inheriting group follow its space (an explicit one keeps its own);
       // moved parts re-express themselves through their own entry
-      if (editable->GetItemType() == eItemPartGroup && static_cast<const PartGroup *>(editable)->m_d.m_spaceReference == PartGroupData::SpaceReference::SR_INHERIT)
+      if (editable->GetItemType() == eItemPartGroup && static_cast<const PartGroup *>(editable)->m_d.m_spaceReference == PartGroupData::SpaceReference::Inherit)
          for (IEditable *const child : SpaceChildren(static_cast<PartGroup *>(editable)))
             if (std::ranges::find(moved, child) == moved.end())
                queue(child, from);
@@ -333,7 +334,7 @@ void LayerSpaceChangeOp::RenderModal()
       m_openModal = false;
       ImGui::OpenPopup("Reference Space Change###ConfirmSpaceChange");
    }
-   if (ImGui::BeginPopupModal("Reference Space Change###ConfirmSpaceChange", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+   if (const MenuPopupPadding menuPad; ImGui::BeginPopupModal("Reference Space Change###ConfirmSpaceChange", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
    {
       vector<string> names;
       for (const Change &change : m_pending)

@@ -93,7 +93,7 @@ void Kicker::WriteRegDefaults()
 
 void Kicker::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
    const float height = m_ptable->GetSurfaceHeight(m_d.m_szSurface, m_d.m_vCenter.x, m_d.m_vCenter.y);
@@ -101,10 +101,14 @@ void Kicker::PhysicSetup(PhysicsEngine* physics, const bool isUI)
                                                          : 1.f);
    if (isUI)
    {
-      HitCircle *const phitcircle = new HitCircle(this, m_d.m_vCenter, radius, height, height + m_d.m_hit_height); // height of kicker hit cylinder
+      // The UI quadtree is a single quadtree in the playfield space: the UI collider bakes the part's reference space transform
+      const Matrix3D uiSpace = m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform;
+      const Vertex3Ds c0 = uiSpace * Vertex3Ds(m_d.m_vCenter.x, m_d.m_vCenter.y, height);
+      const Vertex3Ds c1 = uiSpace * Vertex3Ds(m_d.m_vCenter.x, m_d.m_vCenter.y, height + m_d.m_hit_height);
+      HitCircle *const phitcircle = new HitCircle(this, Vertex2D(c0.x, c0.y), radius, c0.z, c1.z); // height of kicker hit cylinder
       phitcircle->m_ObjType = eKicker;
       phitcircle->m_obj = (IFireEvents *)this;
-      physics->AddCollider(phitcircle, isUI);
+      AddHitObject(physics, phitcircle, isUI);
    }
    else
    {
@@ -128,12 +132,13 @@ void Kicker::PhysicSetup(PhysicsEngine* physics, const bool isUI)
       phitcircle->m_obj = (IFireEvents *)this;
       phitcircle->m_pkicker = this;
       m_phitkickercircle = phitcircle;
-      physics->AddCollider(phitcircle, isUI);
+      AddHitObject(physics, phitcircle, isUI);
    }
 }
 
 void Kicker::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
+   ReleaseHitObjects(isUI);
    if (!isUI)
    {
       m_phitkickercircle = nullptr;
@@ -609,6 +614,16 @@ STDMETHODIMP Kicker::CreateBall(IBall **pResult)
 }
 
 
+void Kicker::ForgetBall(const HitBall *ball)
+{
+   if (m_phitkickercircle == nullptr)
+      return;
+   if (m_phitkickercircle->m_pHitBall == ball)
+      m_phitkickercircle->m_pHitBall = nullptr;
+   if (m_phitkickercircle->m_lastCapturedBall == ball)
+      m_phitkickercircle->m_lastCapturedBall = nullptr;
+}
+
 STDMETHODIMP Kicker::DestroyBall(int *pVal)
 {
    int cnt = 0;
@@ -1017,14 +1032,18 @@ void KickerHitCircle::DoCollide(HitBall *const pball, const Vertex3Ds &hitnormal
 
    if (newBall || ((!hitbit) == (i < 0)))            // New or (Hit && !Vol || UnHit && Vol)
    {
-      if (m_pkicker->m_d.m_legacyMode || newBall)
+      const bool profile109 = GetPhysicProfile() == PhysicProfile::V10_9;
+      if ((m_pkicker->m_d.m_legacyMode || newBall) && !profile109) // V10_9: the hit test does not report the edge just crossed again
       {
          pball->m_d.m_pos += STATICTIME * pball->m_d.m_vel; // move ball slightly forward
       }
 
       if (i < 0) // entering Kickers volume
       {
-         const float grabHeight = (m_hitBBox.zlow + pball->m_d.m_radius) * m_pkicker->m_d.m_hitAccuracy;
+         // Non-legacy: the kicker bevel (DoChangeBallVelocity) lets the ball sink, it is captured once it sank below this height.
+         // V10_9: relative to the kicker surface (scaling it too put it out of reach on raised surfaces, same at height 0)
+         const float grabHeight = profile109 ? m_hitBBox.zlow + pball->m_d.m_radius  * m_pkicker->m_d.m_hitAccuracy
+                                            : (m_hitBBox.zlow + pball->m_d.m_radius) * m_pkicker->m_d.m_hitAccuracy;
          // early out here if the ball is slow and we are near the kicker center
          const bool hitEvent = (pball->m_d.m_pos.z < grabHeight || m_pkicker->m_d.m_legacyMode || newBall);
 

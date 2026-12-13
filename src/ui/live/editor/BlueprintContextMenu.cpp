@@ -17,6 +17,7 @@
 #include "parts/pintable.h"
 #include "renderer/RenderDevice.h"
 #include "ui/EditorClipboard.h"
+#include "ui/live/ImGuiHelpers.h"
 
 namespace VPX::EditorUI
 {
@@ -34,6 +35,7 @@ vector<std::shared_ptr<EditorUIPart>> BlueprintPane::MenuHitParts() const
 
 void BlueprintPane::RenderContextMenu()
 {
+   const MenuPopupPadding menuPad;
    if (!ImGui::BeginPopup("Blueprint Context"))
       return;
    EditorUI& editor = m_editor;
@@ -45,8 +47,14 @@ void BlueprintPane::RenderContextMenu()
       // drag point handle. The commands apply to the clicked point, or to the whole point selection
       // when the clicked point belongs to it (drag point edit mode)
       const std::shared_ptr<EditorUIPart> ownerPart = Resolve(m_menuPointPart);
-      if (ownerPart == nullptr)
+      DragPointCurve* const curve = ownerPart ? ownerPart->GetDragPointCurve() : nullptr;
+      // The clicked point may be gone while the menu is open: its curve rebuilt by a point edit tool shortcut (Ctrl+B,...), or by
+      // an undo/redo. The menu is then closed rather than reading the deleted point
+      if (ownerPart == nullptr
+         || (curve != nullptr && std::ranges::none_of(curve->GetPoints(), [this](const auto& point) { return point.get() == m_menuPoint; })))
       {
+         m_menuPoint = nullptr;
+         ImGui::CloseCurrentPopup();
          ImGui::EndPopup();
          return;
       }
@@ -57,7 +65,6 @@ void BlueprintPane::RenderContextMenu()
       else
          targets.push_back(clickedPoint);
       IEditable* const owner = ownerPart->GetEditable();
-      DragPointCurve* const curve = ownerPart->GetDragPointCurve();
       const auto pointOp = [this, &editor, owner, curve, &targets](const std::function<void(DragPoint*)>& op)
       {
          editor.m_undo.BeginUndo();
@@ -91,6 +98,8 @@ void BlueprintPane::RenderContextMenu()
                   c->DeletePoint(point);
                }
             });
+      if (targets == editor.m_pointSel)
+         CurveEditOp::RenderMenuItems(editor); // Point edit mode tools (bevel,...): they apply to the point selection
       ImGui::EndDisabled();
    }
    else
@@ -264,6 +273,7 @@ void BlueprintPane::RenderDialogs()
    case DialogKind::Translate:
    {
       const char* const title = m_dialog == DialogKind::Rotate ? "Rotate###BlueprintDialog" : m_dialog == DialogKind::Scale ? "Scale###BlueprintDialog" : "Translate###BlueprintDialog";
+      const MenuPopupPadding menuPad;
       if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
       {
          m_dialog = DialogKind::None;
@@ -361,6 +371,7 @@ void BlueprintPane::RenderDialogs()
    case DialogKind::OrderHit:
    case DialogKind::OrderSelect:
    {
+      const MenuPopupPadding menuPad;
       if (!ImGui::BeginPopupModal("Drawing Order###BlueprintDialog", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
       {
          m_dialog = DialogKind::None;

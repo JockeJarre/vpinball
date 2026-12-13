@@ -8,12 +8,7 @@
 
 void InputAction::ClearMapping() { m_inputBindings.clear(); }
 
-void InputAction::LoadMapping(const Settings& settings)
-{
-   const auto propId
-      = Settings::GetRegistry().Register(std::make_unique<VPX::Properties::StringPropertyDef>("Input"s, "Mapping." + m_settingId, "Mapping." + m_settingId, ""s, false, m_defaultMappings));
-   SetMapping(settings.GetString(propId));
-}
+void InputAction::LoadMapping(const Settings& settings) { SetMapping(GetStoredMappingString(settings)); }
 
 void InputAction::SaveMapping(Settings& settings) const
 {
@@ -22,9 +17,16 @@ void InputAction::SaveMapping(Settings& settings) const
    settings.Set(propId, GetMappingString(), false);
 }
 
-void InputAction::SetMapping(const string& mappingString)
+string InputAction::GetStoredMappingString(const Settings& settings) const
 {
-   ClearMapping();
+   const auto propId
+      = Settings::GetRegistry().Register(std::make_unique<VPX::Properties::StringPropertyDef>("Input"s, "Mapping." + m_settingId, "Mapping." + m_settingId, ""s, false, m_defaultMappings));
+   return settings.GetString(propId);
+}
+
+InputAction::MappingBindings InputAction::ParseMappingString(const string& mappingString, EventManager* eventManager)
+{
+   MappingBindings bindings;
 
    // Split by '|' which corresponds to different key bindings (any of them triggers the action, so it is a 'or')
    std::istringstream outerStream(mappingString);
@@ -52,8 +54,8 @@ void InputAction::SetMapping(const string& mappingString)
             {
                axisOrButtonIdString = innerToken.substr(pos + 1);
             }
-            
-            uint16_t deviceId = m_eventManager->GetDeviceId(deviceIdString);
+
+            uint16_t deviceId = eventManager->GetDeviceId(deviceIdString);
             if (int axisOrButtonId; try_parse_int(axisOrButtonIdString, axisOrButtonId) && (axisOrButtonId & 0xFFFF) == axisOrButtonId)
             {
                innerVector.emplace_back(nullptr, nullptr, deviceId, axisOrButtonId);
@@ -73,8 +75,16 @@ void InputAction::SetMapping(const string& mappingString)
             PLOGE << "Invalid input mapping: '" << innerToken << '\'';
          }
       }
-      AddMapping(innerVector);
+      bindings.push_back(std::move(innerVector));
    }
+   return bindings;
+}
+
+void InputAction::SetMapping(const string& mappingString)
+{
+   ClearMapping();
+   for (const vector<ButtonMapping>& mapping : ParseMappingString(mappingString, m_eventManager))
+      AddMapping(mapping);
 }
 
 void InputAction::AddMapping(const vector<ButtonMapping>& mapping)
@@ -110,11 +120,42 @@ void InputAction::UnmapDevice(uint16_t deviceId)
    }
 }
 
+void InputAction::UnmapElement(uint16_t deviceId, uint16_t axisOrButtonId, float axisThreshold, bool axisReversed, bool directOnly, bool byElementIdOnly)
+{
+   for (auto it = m_inputBindings.begin(); it != m_inputBindings.end();)
+   {
+      if (directOnly && it->buttons.size() != 1)
+      {
+         ++it;
+         continue;
+      }
+      std::erase_if(it->buttons,
+         [deviceId, axisOrButtonId, axisThreshold, axisReversed, byElementIdOnly](const ButtonMapping& mapping)
+         {
+            return mapping.GetDeviceId() == deviceId && mapping.GetAxisOrButtonId() == axisOrButtonId
+               && (byElementIdOnly || (mapping.GetAxisThreshold() == axisThreshold && mapping.IsAxisReversed() == axisReversed));
+         });
+      if (it->buttons.empty())
+         it = m_inputBindings.erase(it);
+      else
+         ++it;
+   }
+}
+
 bool InputAction::IsMappedToDevice(uint16_t deviceId) const
 {
    for (const auto& binding : m_inputBindings)
       for (const ButtonMapping& mapping : binding.buttons)
          if (mapping.GetDeviceId() == deviceId)
+            return true;
+   return false;
+}
+
+bool InputAction::IsMappedToElement(uint16_t deviceId, uint16_t axisOrButtonId) const
+{
+   for (const auto& binding : m_inputBindings)
+      for (const ButtonMapping& mapping : binding.buttons)
+         if (mapping.GetDeviceId() == deviceId && mapping.GetAxisOrButtonId() == axisOrButtonId)
             return true;
    return false;
 }
@@ -284,7 +325,7 @@ void InputAction::OnInputChanged(ButtonMapping*)
 
    if (m_isPressed != wasPressed)
    {
-      m_lastOnChangeUs = usec();
+      m_lastOnChangeUs = SDL_GetTicksNS() / 1000;
       if (m_eventManager->OnInputActionStateChanged(this))
          m_onStateChange(*this, wasPressed, m_isPressed);
       if (m_isPressed && m_repeatPeriodUs >= 0)
@@ -298,7 +339,7 @@ void InputAction::OnUpdate()
 {
    if (m_isPressed)
    {
-      const uint64_t now = usec();
+      const uint64_t now = SDL_GetTicksNS() / 1000;
       if (now >= m_lastOnChangeUs + m_repeatPeriodUs)
       {
          m_lastOnChangeUs = now;
@@ -317,9 +358,4 @@ void InputAction::SetRepeatPeriod(int delayMs)
       if (m_isPressed && m_repeatPeriodUs >= 0)
          m_eventManager->RegisterOnUpdate(this);
    }
-}
-
-bool InputAction::IsNavigationAction() const
-{
-   return m_eventManager->IsUINavigationActionId(GetActionId());
 }

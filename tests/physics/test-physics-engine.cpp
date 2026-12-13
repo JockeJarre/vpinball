@@ -6,6 +6,7 @@
 
 #include "parts/ball.h"
 #include "parts/pintable.h"
+#include "parts/spinner.h"
 #include "parts/trigger.h"
 #include "physics/PhysicsEngine.h"
 #include "physics/collide.h"
@@ -23,8 +24,8 @@ TEST_CASE("PhysicsEngine: engine setup and stepping")
 
    SUBCASE("an empty table has the cabinet bounding hit shapes")
    {
-      // 4 side walls + top glass polygon (the playfield and top glass planes are not in the quadtree)
-      CHECK(physics->GetHitObjects().size() == 5);
+      // 4 side walls (the playfield and top glass planes are not in the quadtree)
+      CHECK(physics->GetHitObjects().size() == 4);
       CHECK(physics->GetBalls().empty());
    }
 
@@ -84,6 +85,70 @@ TEST_CASE("PhysicsEngine: gravity")
       CHECK(d.m_pos.y > 500.f); // moved down-table
       CHECK(d.m_vel.y > 0.f); // still rolling/sliding down-table
       CHECK(d.m_pos.z == doctest::Approx(DEFAULT_BALL_SIZE).epsilon(0.1)); // stays on the playfield
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Cabinet nudge: the pseudo-force is injected as a per-step delta-v on every free ball
+// (HitBall::UpdateVelocities), projected from the cabinet's horizontal acceleration into
+// the playfield frame (PhysicsEngine::GetFrameAcceleration). Headless, the cabinet
+// acceleration comes from SetCabinetAcceleration (with a player it is the nudge handler's).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("PhysicsEngine: cabinet nudge pseudo-force")
+{
+   PhysicsTestHarness harness;
+
+   SUBCASE("the frame acceleration is the slope-projected cabinet acceleration")
+   {
+      harness.Start();
+      PhysicsEngine *const physics = harness.GetEngine();
+
+      // Flat playfield: the front/back component stays in the playfield plane
+      harness.GetTable()->m_angletiltMin = harness.GetTable()->m_angletiltMax = 0.f;
+      physics->SetCabinetAcceleration(Vertex2D(2.f, -3.f));
+      Vertex3Ds frame = physics->GetFrameAcceleration();
+      CHECK(frame.x == doctest::Approx(-MS2TOVPUVPT2(2.f)));
+      CHECK(frame.y == doctest::Approx(MS2TOVPUVPT2(3.f)));
+      CHECK(fabsf(frame.z) < 1e-6f);
+
+      // Tilted: the front/back component splits between the playfield and its normal
+      harness.GetTable()->m_angletiltMin = harness.GetTable()->m_angletiltMax = 30.f;
+      frame = physics->GetFrameAcceleration();
+      CHECK(frame.y == doctest::Approx(MS2TOVPUVPT2(3.f) * cosf(ANGTORAD(30.f))));
+      CHECK(frame.z == doctest::Approx(MS2TOVPUVPT2(3.f) * sinf(ANGTORAD(30.f))));
+
+      physics->SetCabinetAcceleration(Vertex2D(0.f, 0.f));
+      CHECK(physics->GetFrameAcceleration().LengthSquared() == doctest::Approx(0.f));
+   }
+
+   SUBCASE("a free ball gains the nudge as a per-step delta-v")
+   {
+      harness.SetPlayfieldFloorEnabled(false);
+      harness.SetGravity(0.f, 0.f); // isolate the pseudo-force
+      Ball *const ball = harness.AddBall(500.f, 1000.f, 800.f);
+      harness.Start();
+      harness.GetEngine()->SetCabinetAcceleration(Vertex2D(2.f, 0.f));
+
+      harness.Step();
+      CHECK(ball->m_hitBall.m_d.m_vel.x == doctest::Approx(-MS2TOVPUVPT2(2.f) * PHYS_FACTOR));
+      CHECK(fabsf(ball->m_hitBall.m_d.m_vel.y) < 1e-6f);
+
+      harness.AdvanceMs(4);
+      CHECK(ball->m_hitBall.m_d.m_vel.x == doctest::Approx(-5.f * MS2TOVPUVPT2(2.f) * PHYS_FACTOR));
+   }
+
+   SUBCASE("a kicker-captured ball does not feel the nudge")
+   {
+      // Documented contract: a locked ball is frozen in the cabinet frame, no pseudo-force, no gravity
+      Ball *const ball = harness.AddBall(500.f, 1000.f, 0.f);
+      harness.Start();
+      ball->m_hitBall.m_d.m_lockedInKicker = true;
+      harness.GetEngine()->SetCabinetAcceleration(Vertex2D(5.f, 5.f));
+
+      harness.AdvanceMs(200);
+      CHECK(ball->m_hitBall.m_d.m_pos == Vertex3Ds(500.f, 1000.f, DEFAULT_BALL_SIZE));
+      CHECK(ball->m_hitBall.m_d.m_vel == Vertex3Ds(0.f, 0.f, 0.f));
    }
 }
 
@@ -198,6 +263,29 @@ TEST_CASE("PhysicsEngine: wall collisions")
 
       CHECK(bounced);
       CHECK(maxY < 2000.f); // contact at ~1975
+   }
+
+   SUBCASE("sloped glass: the side walls seal up to the glass")
+   {
+      PinTable *const table = harness.GetTable();
+      table->m_glassTopHeight = 210.f;
+      table->m_glassBottomHeight = 100.f;
+      // Flying ball above the low glass end but below the sloped glass plane: flat-topped side
+      // walls left the sides open below the glass and the ball escaped from the table
+      Ball *const ball = harness.AddBall(500.f, 200.f, 135.f, -400.f, 0.f, 0.f); // center at z=160, toward the left edge
+      harness.Start();
+
+      float minX = 500.f;
+      const bool bounced = harness.AdvanceUntil(
+         [&]()
+         {
+            minX = min(minX, ball->m_hitBall.m_d.m_pos.x);
+            return ball->m_hitBall.m_d.m_vel.x > 0.f;
+         },
+         2000);
+
+      CHECK(bounced);
+      CHECK(minX > 0.f); // the ball never left the table (contact at ~25)
    }
 }
 
@@ -332,8 +420,13 @@ TEST_CASE("PhysicsEngine: column of 4 stacked balls comes to rest")
    // Ghostbusters-like situation: balls resting on the playfield one above the
    // other. A shaft exactly one ball wide keeps the column vertical, so the
    // only thing holding each ball is the ball-ball contact with the one below.
+   // Also at 2x gravity: stacked balls get about one step of gravity (|g| dt) as impact every step, above the fixed
+   // resting-scale impact speed (0.25) from 1.4x on, and the stack bounced (V10_9 scales the threshold with the gravity)
+   for (const float strength : { (float)GRAVITYCONST, 2.f * (float)GRAVITYCONST })
+   {
+   CAPTURE(strength);
    PhysicsTestHarness harness;
-   harness.SetGravity(0.f, GRAVITYCONST); // straight down: pure vertical stack
+   harness.SetGravity(0.f, strength); // straight down: pure vertical stack
 
    harness.AddWallSegment(474.f, 450.f, 474.f, 550.f, 0.f, 200.f);
    harness.AddWallSegment(526.f, 450.f, 526.f, 550.f, 0.f, 200.f);
@@ -374,10 +467,11 @@ TEST_CASE("PhysicsEngine: column of 4 stacked balls comes to rest")
    for (int b = 0; b < 4; ++b)
    {
       INFO("ball ", b, " z=", balls[b]->m_d.m_pos.z, " vz=", balls[b]->m_d.m_vel.z, " maxSpeed=", maxPerBall[b]);
-      CHECK(maxPerBall[b] < (b == 0 ? 0.25f : 0.05f));
+      CHECK(maxPerBall[b] < (b == 0 ? 0.25f * strength / (float)GRAVITYCONST : 0.05f));
    }
    for (int i = 0; i < 4; ++i)
       CHECK((balls[i]->m_d.m_pos - pos[i]).Length() < 0.5f);
+   }
 }
 
 TEST_CASE("PhysicsEngine: a ball hitting a resting pair passes the impulse on" * doctest::should_fail(!kFixPhysics))
@@ -565,5 +659,44 @@ TEST_CASE("PhysicsEngine: ray cast")
    {
       harness.GetEngine()->RayCast(Vertex3Ds(100.f, 100.f, 25.f), Vertex3Ds(700.f, 100.f, 25.f), false, hits);
       CHECK(hits.empty());
+   }
+}
+
+TEST_CASE("PhysicsEngine: spinner edge hits follow the ball size")
+{
+   // A ball passing beside the end of the spinner axis hits it when it overlaps it. The axis segments used to be extended
+   // by PHYS_SKIN (the default ball radius) whatever the ball size; V10_9 extends them by the actual ball radius
+   for (const float radius : { 25.f, 40.f })
+   {
+      CAPTURE(radius);
+      PhysicsTestHarness harness;
+      harness.SetGravity(0.f, 0.f); // floating ball at constant speed
+      harness.SetPlayfieldFloorEnabled(false);
+
+      Spinner *const spinner = Spinner::COMCreate();
+      spinner->Init(500.f, 500.f, false);
+      spinner->SetName("TestSpinner");
+      spinner->m_d.m_length = 80.f; // axis from x = 460 to 540
+      spinner->m_d.m_rotation = 0.f;
+      spinner->m_d.m_showBracket = false; // its posts stand right past the axis ends
+      harness.GetTable()->AddPart(spinner);
+      spinner->Release(); // owned by the table
+
+      // Crossing the axis line 30 past its end: overlaps it with a 40 radius ball, misses it by 5 with a 25 one
+      Ball *const ball = harness.AddBall(570.f, 400.f, 0.f, 0.f, 50.f, 0.f, radius);
+      harness.Start();
+
+      float maxAngle = 0.f;
+      harness.AdvanceUntil([&]()
+         {
+            float angle;
+            spinner->get_CurrentAngle(&angle);
+            maxAngle = max(maxAngle, fabsf(angle));
+            return ball->m_hitBall.m_d.m_pos.y > 600.f;
+         }, 1000);
+      if (radius > 30.f)
+         CHECK(maxAngle > 1.f);
+      else
+         CHECK(maxAngle == 0.f);
    }
 }

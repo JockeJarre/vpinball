@@ -31,6 +31,19 @@ static constexpr float kSpatialPlayfieldGain = 0.5f;
 namespace VPX
 {
 
+namespace
+{
+   struct InitializationDoneGuard
+   {
+      explicit InitializationDoneGuard(std::atomic<bool>& done)
+         : done(done)
+      {
+      }
+      ~InitializationDoneGuard() { done.store(true, std::memory_order_release); }
+      std::atomic<bool>& done;
+   };
+} // namespace
+
 std::shared_ptr<progschj::ThreadPool> SoundPlayer::SharedCommandQueue()
 {
    // Only weakly referenced: the pool is destroyed when the last player is
@@ -56,20 +69,23 @@ SoundPlayer* SoundPlayer::Create(const AudioPlayer* audioPlayer, Sound* sound, S
    return new SoundPlayer(audioPlayer, sound, target);
 }
 
-SoundPlayer* SoundPlayer::Create(const AudioPlayer* audioPlayer, const std::filesystem::path& filename)
+SoundPlayer* SoundPlayer::Create(const AudioPlayer* audioPlayer, const std::filesystem::path& filename, const bool scriptEvents)
 {
    // Decode and resample the sound on the ancillary thread as this is fairly heavy
-   return new SoundPlayer(audioPlayer, filename);
+   return new SoundPlayer(audioPlayer, filename, scriptEvents);
 }
 
-SoundPlayer::SoundPlayer(const AudioPlayer* audioPlayer, const std::filesystem::path& filename)
+SoundPlayer::SoundPlayer(const AudioPlayer* audioPlayer, const std::filesystem::path& filename, const bool scriptEvents)
    : m_audioPlayer(audioPlayer)
    , m_outputTarget(SoundOutTypes::SNDOUT_BACKGLASS)
+   , m_dataVersion(0) // Music: file data is read from disk, not from a Sound's buffer
    , m_callbackId(""s) // Music: no callback information as there is at most one music playing
+   , m_scriptEvents(scriptEvents)
 {
    m_commandQueue->enqueue(
       [this, filename]()
       {
+         InitializationDoneGuard initializationDone { m_initializationDone };
          ma_engine* engine = m_audioPlayer->GetEngine(m_outputTarget);
          if (engine == nullptr)
             return;
@@ -148,6 +164,7 @@ SoundPlayer::SoundPlayer(const AudioPlayer* audioPlayer, const std::filesystem::
             }
          }
 
+         m_soundReady.store(true, std::memory_order_release);
          if (!IsPlaying())
             ma_sound_start(m_sound.get());
       });
@@ -156,11 +173,13 @@ SoundPlayer::SoundPlayer(const AudioPlayer* audioPlayer, const std::filesystem::
 SoundPlayer::SoundPlayer(const AudioPlayer* audioPlayer, Sound* sound, SoundOutTypes target)
    : m_audioPlayer(audioPlayer)
    , m_outputTarget(target)
+   , m_dataVersion(sound->GetDataVersion())
    , m_callbackId(sound->GetName())
 {
    m_commandQueue->enqueue(
       [this, sound]()
       {
+         InitializationDoneGuard initializationDone { m_initializationDone };
          ma_engine* engine = m_audioPlayer->GetEngine(m_outputTarget);
          if (engine == nullptr)
             return;
@@ -239,6 +258,7 @@ SoundPlayer::SoundPlayer(const AudioPlayer* audioPlayer, Sound* sound, SoundOutT
             return;
          }
 
+         m_soundReady.store(true, std::memory_order_release);
          if (!IsPlaying())
             ma_sound_start(m_sound.get());
       });
@@ -249,12 +269,13 @@ SoundPlayer::~SoundPlayer()
    // Stop new loop restarts from being enqueued before draining the queue: a sound end arriving
    // after the drain would otherwise run ma_sound_start on an uninitialized sound
    m_alive->store(false);
-   if (m_sound)
+   if (m_soundReady.load(std::memory_order_acquire)) // Only once initialized: a pending initialization would overwrite it
       m_sound->endCallback = nullptr;
    // The queue is shared: wait for the commands this player sent, which its one thread runs in order
    m_commandQueue->enqueue_block([] { }).wait();
    if (m_sound)
    {
+      m_sound->endCallback = nullptr; // May have been initialized during the drain
       ma_sound_stop(m_sound.get());
       ma_sound_uninit(m_sound.get());
    }
@@ -433,7 +454,7 @@ void SoundPlayer::Stop()
 float SoundPlayer::GetPosition() const
 {
    float pos = 0.f;
-   if (ma_sound_get_cursor_in_seconds(m_sound.get(), &pos) == MA_SUCCESS)
+   if (m_soundReady.load(std::memory_order_acquire) && ma_sound_get_cursor_in_seconds(m_sound.get(), &pos) == MA_SUCCESS)
       return pos;
    return 0.f;
 }
@@ -450,7 +471,21 @@ void SoundPlayer::SetPosition(float pos)
 
 bool SoundPlayer::IsPlaying() const
 {
-   return m_sound && ma_sound_is_playing(m_sound.get());
+   // Any thread: m_sound is only read once initialized on the command thread
+   return m_soundReady.load(std::memory_order_acquire) && ma_sound_is_playing(m_sound.get());
+}
+
+bool SoundPlayer::IsAvailableForReuse() const { return m_initializationDone.load(std::memory_order_acquire) && !IsPlaying(); }
+
+void SoundPlayer::SetLooping(const bool loop)
+{
+   // Gapless loop by the data source (no end callback while looping)
+   m_commandQueue->enqueue(
+      [this, loop]()
+      {
+         if (m_sound)
+            ma_sound_set_looping(m_sound.get(), loop ? MA_TRUE : MA_FALSE);
+      });
 }
 
 void SoundPlayer::OnSoundEnd(void* pUserData, ma_sound* pSound)
@@ -459,7 +494,7 @@ void SoundPlayer::OnSoundEnd(void* pUserData, ma_sound* pSound)
    if (me->m_loopCount == 0)
    {
       // The haptic mirror does not emit script events: the playfield player already does
-      if (me->m_outputTarget != SoundOutTypes::SNDOUT_HAPTIC && g_pplayer)
+      if (me->m_scriptEvents && me->m_outputTarget != SoundOutTypes::SNDOUT_HAPTIC && g_pplayer)
          g_pplayer->m_pluginManager.GetMsgAPI().RunOnMainThread(
             g_pplayer->m_pluginAPI.GetVPXEndPointId(), 0.0,
             [](void* callbackInfo)
@@ -504,10 +539,10 @@ void SoundPlayer::UpdateDoppler(float x, float y, float z)
    const float dy = (y - ly) * kVPUToMeters;
    const float dz = (z - lz) * kVPUToMeters;
    const float distance = sqrtf(dx * dx + dy * dy + dz * dz);
-   const auto now = std::chrono::steady_clock::now();
+   const uint64_t now = SDL_GetTicksNS();
    if (m_hasLastDistance)
    {
-      const float dt = std::chrono::duration<float>(now - m_lastPosTime).count();
+      const float dt = static_cast<float>(static_cast<double>(now - m_lastPosTimeNs) / 1000000000.);
       if (dt > 0.001f && dt < 0.5f)
       {
          const float radialVelocity = (distance - m_lastDistance) / dt; // m/s, positive = moving away from the listener
@@ -518,7 +553,7 @@ void SoundPlayer::UpdateDoppler(float x, float y, float z)
          m_dopplerFactor = 1.f; // Position jumped, not a continuous movement
    }
    m_lastDistance = distance;
-   m_lastPosTime = now;
+   m_lastPosTimeNs = now;
    m_hasLastDistance = true;
 }
 }

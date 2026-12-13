@@ -31,7 +31,8 @@
     <Link>
       <!-- libwinevbs first, so that the COM/OLE functions it provides are not resolved to the system ole32/oleaut32 -->
       <AdditionalDependencies>$(WineVbsLib);%(AdditionalDependencies)</AdditionalDependencies>
-      <SubSystem>Console</SubSystem>
+      <SubSystem>Windows</SubSystem>
+      <EntryPointSymbol>mainCRTStartup</EntryPointSymbol>
     </Link>
     <Manifest>
       <!-- UTF-8 process code page (see the manifest file) -->
@@ -45,6 +46,7 @@
     </ClCompile>
     <ClCompile Include="$(SolutionDir)/../../src/core/generated/vpinball_standalone_i_proxy.cpp" />
     <ClCompile Include="$(SolutionDir)/../../src/core/main.cpp" />
+    <ResourceCompile Include="$(SolutionDir)/../../src/core/vpversion.rc" />
   </ItemGroup>
   <Import Project="vpx-plugins.props" />
   <!-- The Win32 editor, its resources and the registered COM type library are not part of the

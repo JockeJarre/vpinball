@@ -456,9 +456,9 @@ void ViewportSidebar::RenderItemTab()
    // Reference space shared by the selection (same info as the status overlay)
    if (const std::optional<PartGroupData::SpaceReference> space = editor.GetSelectionSpace(); space.has_value())
    {
-      const char* const spaceNames[] = { "Playfield", "Cabinet", "Cabinet Feet", "Room" };
+      const char* const spaceNames[] = { "Inherit", "Playfield", "Room" };
       ImGui::PushStyleColor(ImGuiCol_Text, EditorTheme::V(EditorTheme::TextDim));
-      ImGui::Text("Space: %s", spaceNames[clamp(static_cast<int>(*space), 0, 3)]);
+      ImGui::Text("Space: %s", spaceNames[clamp(static_cast<int>(*space), 1, 2)]);
       ImGui::PopStyleColor();
    }
 }
@@ -565,7 +565,7 @@ void ViewportSidebar::RenderViewTab()
       ImGui::TextUnformatted("Projection");
       ImGui::SameLine(64.f * editor.m_liveUI.GetDPI());
       const char* proj = m_pane.m_perspectiveCam ? "Perspective" : "Orthographic";
-      if (ImGui::BeginCombo("##proj", proj))
+      if (const MenuPopupPadding comboPad; ImGui::BeginCombo("##proj", proj))
       {
          if (ImGui::Selectable("Perspective", m_pane.m_perspectiveCam))
             m_pane.SetPerspectiveCam(true);

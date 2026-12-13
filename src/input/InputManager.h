@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 #include <bitset>
 #include <mutex>
+#include <optional>
 
 #include "input/InputAction.h"
 #include "input/PhysicsSensor.h"
@@ -29,7 +30,7 @@ public:
    ~InputManager() override;
 
    ///// Game Actions
-   const vector<std::unique_ptr<InputAction>>& GetInputActions() { return m_inputActions; }
+   const vector<std::unique_ptr<InputAction>>& GetInputActions() const { return m_inputActions; }
    unsigned int GetLeftFlipperActionId() const { return m_leftFlipperActionId; }
    unsigned int GetRightFlipperActionId() const { return m_rightFlipperActionId; }
    unsigned int GetStagedLeftFlipperActionId() const { return m_stagedLeftFlipperActionId; }
@@ -71,12 +72,11 @@ public:
    unsigned int GetRulesActionId() const { return m_rulesActionId; }
    unsigned int GetMouseLeftActionId() const { return m_mouseLeftActionId; }
    unsigned int GetMouseRightActionId() const { return m_mouseRightActionId; }
-   bool IsUINavigationActionId(unsigned int id) const override;
    bool IsPressed(int actionId) const;
    int GetWindowVirtualKeyForAction(unsigned int actionId) const;
 
-   void EnableRumbleFeedback(bool enable) { m_rumbleMode = enable; }
-   bool IsRumbleFeedbackEnabled() const { return m_rumbleMode; }
+   void SetRumbleMode(int mode) { m_rumbleMode = mode; } // See m_rumbleMode
+   int GetRumbleMode() const { return m_rumbleMode; }
 
    ///// Input devices
    enum class DeviceType
@@ -109,6 +109,14 @@ public:
    bool IsDeviceConnected(uint16_t deviceId) const;
    bool IsDeviceMapped(uint16_t deviceId) const;
    string GetDeviceElementName(uint16_t deviceId, uint16_t buttonOrAxisId) const;
+   struct DeviceElement
+   {
+      uint16_t id;
+      bool isAxis;
+      string name;
+   };
+   vector<DeviceElement> GetDeviceElements(uint16_t deviceId) const;
+   std::optional<float> GetAxisPosition(uint16_t deviceId, uint16_t axisId) const; // Last reported position, if any
    DeviceType GetDeviceType(uint16_t deviceId) const;
    uint16_t GetKeyboardDeviceId() const { return m_keyboardDeviceId; }
    uint16_t GetMouseDeviceId() const { return m_mouseDeviceId; }
@@ -116,6 +124,10 @@ public:
    vector<uint32_t> GetAllAxis() const;
 
    void ProcessInput();
+
+   // Automation support (test harness): when set, the automatic layout proposal is discarded instead of being
+   // interactively proposed to the user. This is a process wide switch as it must be set before players are created.
+   static void SuppressAutoLayoutProposal(bool suppress) { s_suppressAutoLayoutProposal = suppress; }
 
    void HandleSDLEvent(const SDL_Event& e);
    void PushButtonEvent(uint16_t deviceId, uint16_t buttonId, uint64_t timestampNs, bool isPressed);
@@ -127,21 +139,32 @@ public:
    void AddAxisListener(std::function<void()> listener) { m_axisListeners.push_back(std::move(listener)); }
    void ClearAxisListeners() { m_axisListeners.clear(); }
 
+   // Whether a VR controller aim pointer is currently hovering a scrollable pane
+   // of the InGame UI surface: while true, UI navigation axes scroll that pane
+   // and pointer gestures (wheel/drag) own its scroll position
+   bool IsUIPointerScrollingActive() const;
+   bool AreXRControllerMappingsSuspended() const { return IsVRUIInputModeActive(); }
+
    void RegisterOnUpdate(InputAction* action) override;
    void UnregisterOnUpdate(InputAction* action) override;
 
    struct TouchRegionDef
    {
-      RECT region;
+      RECT region; // In percent of the playfield view, oriented as the UI (see LiveUI::GetUIOrientation)
       unsigned int actionId;
       int directStateSlot;
+      string label; // Overlay label, empty for a region sharing the area of a labeled one
    };
    bool HasTouchInput() const { return m_supportsTouch; }
+   void OnTouchScreenUsed();
    const vector<TouchRegionDef>& GetTouchState() const { return m_touchRegionMap; }
+   bool IsTouchRegionPressed(const TouchRegionDef& region) const { return m_inputActions[region.actionId]->GetDirectState(region.directStateSlot); }
 
    void StartButtonCapture();
+   void EndButtonCapture();
    const vector<ButtonMapping>& GetButtonCapture() const { return m_buttonCapture; }
    string GetMappingLabel(const vector<ButtonMapping>& mappings) const override;
+   bool IsButtonCaptureActive() const { return m_buttonCaptureState != 0; }
    bool IsButtonCaptureDone() const { return m_buttonCaptureState == 2; }
 
    // ButtonInputEventManager
@@ -199,6 +222,11 @@ public:
 
    int m_leftFlipperLastChangePollDelay = 0;
 
+   // Flipper key to flipper latency log (diagnostics for late flips). A flipper solenoid turning on (Flipper::RotateToEnd) is
+   // matched with the last flipper key press, if not older than 500 ms. Late flips are logged as they happen, a summary at exit
+   void OnFlipperRotateToEnd(const string& flipperName);
+   void LogFlipLatencySummary();
+
    // Used to add/remove the OpenXR input handler
    void AddInputHandler(std::unique_ptr<InputHandler> handler);
    std::unique_ptr<InputHandler> RemoveInputHandler(InputHandler* handler);
@@ -210,6 +238,23 @@ public:
 private:
    class Player* m_player;
    Settings& m_appSettings; // Input configuration is an application wide setting (not overridable per table)
+
+   // Flip latency log, see OnFlipperRotateToEnd
+   uint64_t m_lastButtonEventNs = 0; // SDL timestamp of the input event being processed
+   struct FlipPress
+   {
+      bool valid = false;
+      bool left = false;
+      uint64_t eventUs = 0;       // When the input device reported the press (us, SDL_GetTicksNS time base)
+      uint64_t processedUs = 0;   // When VPX processed it (fired the KeyDown)
+      int64_t gameUs = 0;         // Game time matching eventUs
+      unsigned int pollGapUs = 0; // Gap between the input processing that saw the press and the previous one
+   };
+   FlipPress m_flipPress;
+   bool m_inFlipperKeyDispatch = false; // Firing a flipper key event: a flipper turning on now is driven by the script, not by the ROM
+   unsigned int m_flipCount = 0, m_lateFlipCount = 0;
+   int64_t m_flipGameLatencySumUs = 0, m_flipGameLatencyMaxUs = INT64_MIN, m_flipRealLatencyMaxUs = 0;
+   void OnFlipperKeyPressed(const bool left);
 
    void CreateInputActions();
    InputAction* AddAction(std::unique_ptr<InputAction>&& action);
@@ -259,8 +304,22 @@ private:
    vector<InputAction*> m_onUpdateActions;
    const unsigned int m_onActionEventMsgId;
 
+   bool m_vrUIInputModeActive = false;
+   bool IsVRControllerDevice(uint16_t deviceId) const;
+   bool IsVRUIInputModeActive() const;
+   bool IsXRMappingInputSuspended(uint16_t deviceId) const { return m_vrUIInputModeActive && IsVRControllerDevice(deviceId); }
+   void UpdateVRUIInputMode();
+   void ReleaseXRControllerMappings(uint64_t timestampNs);
+
    ankerl::unordered_dense::map<uint32_t, vector<SensorMapping*>> m_sensorMappings;
    vector<std::function<void()>> m_axisListeners;
+
+   // Latest reported position per axis: while the InGame UI is open and a VR
+   // controller points at its surface, axes bound to UI navigation actions are
+   // repurposed as mouse-wheel scroll of the pointed pane (see ProcessInput)
+   ankerl::unordered_dense::map<uint32_t, float> m_axisPositions;
+   uint64_t m_lastUIScrollUs = 0; // Last VR pointer stick scroll, for a frame rate independent scroll speed
+   float UINavWheelForAxis(uint32_t deviceAndAxisId, float position, bool horizontal, bool& navBound) const;
 
    class DeviceDef final
    {
@@ -306,7 +365,7 @@ private:
    class SDLInputHandler* m_sdlHandler = nullptr;
 
    void Autostart(const uint32_t initialDelayMs, const uint32_t retryDelayMs);
-   uint32_t m_autoStartTimestamp = 0;
+   uint64_t m_autoStartTimestamp = 0;
    bool m_gameStartedOnce = false;
    bool m_acceptStartupEvents = false;
    bool m_autoStartPressed = false;
@@ -321,14 +380,14 @@ private:
    {
       float low = 0.f;
       float high = 0.f;
-      uint32_t endMs = 0;
+      uint64_t endMs = 0;
    };
    static constexpr int RUMBLE_PULSE_SLOTS = 8;
    RumblePulse m_rumblePulses[RUMBLE_PULSE_SLOTS];
    std::mutex m_rumbleMutex;
    float m_rumbleSentLow = 0.f; // What the device is currently playing
    float m_rumbleSentHigh = 0.f;
-   uint32_t m_rumbleSentEndMs = 0;
+   uint64_t m_rumbleSentEndMs = 0;
    bool m_rumbleSentKickLow = false;
    bool m_rumbleSentKickHigh = false;
    // A new pulse at RUMBLE_KICK_MIN_LEVEL or above is flagged as a kick for RUMBLE_KICK_MS (see PlayRumble).
@@ -338,9 +397,9 @@ private:
    static constexpr float RUMBLE_KICK_MIN_LEVEL = (0.6f - 0.3f) / 0.7f; // level from which a pulse gets the kick; pulses meant as a light touch stay below it
    float m_rumbleMixLow = 0.f; // The mix before the kick, to tell a new hit from a kick ending
    float m_rumbleMixHigh = 0.f;
-   uint32_t m_rumbleKickLowEndMs = 0;
-   uint32_t m_rumbleKickHighEndMs = 0;
-   void UpdateRumbleOutput(const uint32_t now); // m_rumbleMutex must be held
+   uint64_t m_rumbleKickLowEndMs = 0;
+   uint64_t m_rumbleKickHighEndMs = 0;
+   void UpdateRumbleOutput(const uint64_t now); // m_rumbleMutex must be held
    void SendRumble(const float low, const float high, const int ms_duration, const bool kickLow, const bool kickHigh);
    float m_rumbleFlipperContact = 1.f; // Strength of the rumble played on flipper/ball contact, 0 disables it
    float m_rumbleBumper = 1.f; // Strength of the bumper rumble, 0 disables it
@@ -351,8 +410,11 @@ private:
    float m_rumbleBallBall = 1.f; // Strength of the rumble played when two balls collide, 0 disables it
    int m_nudgeRumbleCooldownMs = 0; // Physics milliseconds left before another nudge rumble may be played
 
+   static bool s_suppressAutoLayoutProposal;
+
 #ifdef _WIN32
    HHOOK m_hKeyboardHook = nullptr;
+
    static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
    STICKYKEYS m_StartupStickyKeys = { };
    TOGGLEKEYS m_StartupToggleKeys = { };

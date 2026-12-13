@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "gpuprofiler.h"
 #include "math/matrix.h"
 #include "math/ModelViewProj.h"
@@ -87,10 +89,18 @@ public:
    RenderView* GetActiveView() const { return m_activeView; }
    RenderView* GetPrimaryView() const { return m_primaryView.get(); }
    RenderView* GetVRMirrorView() const { return m_vrMirrorView.get(); }
+   RenderView* GetCaptureUIView() const { return m_captureUIView.get(); }
 
-   // Computes the diffuse irradiance environment map used by platforms without GPU irradiance
-   // prefiltering (DX9, OpenGL ES, Apple, wasm, Android XR). Stateless, shared by all CPU paths.
-   static std::shared_ptr<BaseTexture> EnvmapPrecalc(const std::shared_ptr<const BaseTexture>& envTex, const unsigned int rad_env_xres, const unsigned int rad_env_yres);
+   // Precomputed environment lighting maps (see DoEnvmapGlossy and DoEnvmapDiffuse in the material shaders)
+   struct EnvmapPrecalcResult
+   {
+      // Mip chain of the environment map: level 0 is the image, the levels the glossy lookup reads are prefiltered with the lobes it maps to them
+      vector<std::shared_ptr<const BaseTexture>> glossyMips;
+      // Diffuse irradiance map (tex_diffuse_env), same equirectangular mapping
+      std::shared_ptr<BaseTexture> irradiance;
+   };
+   // Computes the environment lighting maps on the CPU (all backends), both empty if the image can not be read. Stateless.
+   static EnvmapPrecalcResult EnvmapPrecalc(const std::shared_ptr<const BaseTexture>& envTex, const unsigned int irradianceWidth, const unsigned int irradianceHeight);
    const vector<RenderView*>& GetViews() const { return m_renderViews; }
    RenderView* CreateEditorView(); // Registers a Kind::Editor view (an editor viewport drawing to its area of a shared output)
    void ReleaseEditorView(RenderView* view); // Unregisters a view made by CreateEditorView (destroyed at the next frame's record start)
@@ -109,30 +119,25 @@ public:
    int GetDisplayWidth() const { return m_activeView->GetDisplayWidth(); } // Playfield display width, taking in consideration stretching applied by some stereo modes
    int GetDisplayHeight() const { return m_activeView->GetDisplayHeight(); } // Playfield display width, taking in consideration stretching applied by some stereo modes
    float GetDisplayAspectRatio() const { return m_activeView->GetDisplayAspectRatio(); }
-   void InitLayout(const float xpixoff = 0.f, const float ypixoff = 0.f)
+   void InvalidateLayout()
    {
-      m_activeView->InitLayout(xpixoff, ypixoff);
-   } // Reset both the base and the current MVP to the default view setup, with an optional pixel offset for AA
-   void SetFlip(ModelViewProj::FlipMode flipMode)
-   {
-      m_activeView->SetFlip(flipMode);
-   } // Flip the rendered image horizontally and/or vertically (e.g. for rear projection setups), applied to base MVP
+      for (RenderView* view : m_renderViews)
+         view->InvalidateLayout();
+   } // Mark all views' camera layout as stale: recomputed lazily on next access or render
+   // Flip the rendered image horizontally and/or vertically (e.g. for rear projection setups), applied to base MVP
+   void SetFlip(ModelViewProj::FlipMode flipMode) { m_activeView->SetFlip(flipMode); }
    void SetViewProj(const Matrix3D& view, const Matrix3D& proj) { m_activeView->SetViewProj(view, proj); } // Override the MVP, applied to the base MVP
-   void SetReflection(const Matrix3D& reflectionMatrix)
-   {
-      m_activeView->SetReflection(reflectionMatrix);
-   } // Set a reflection matrix to be applied to the view matrix, used for mirror reflections, applied to current MVP, NOT the base MVP
-   void ApplyViewJitter(const float xpixoff, const float ypixoff)
-   {
-      m_activeView->ApplyViewJitter(xpixoff, ypixoff);
-   } // Apply a sub pixel offset to the projection of the current MVP (same offset as InitLayout but without resetting view and base MVP, allowing to jitter a reflected MVP)
-   const ModelViewProj& GetMVP() const { return m_activeView->m_mvp; }
+   // Set a reflection matrix to be applied to the view matrix, used for mirror reflections, applied to current MVP, NOT the base MVP
+   void SetReflection(const Matrix3D& reflectionMatrix) { m_activeView->SetReflection(reflectionMatrix); }
+   // Clip plane in playfield space (nullptr to clear), applied in the reference space of the parts rendered next
+   void SetClipPlane(const vec4* playfieldPlane) { m_activeView->SetClipPlane(playfieldPlane); }
+   // Add a sub pixel offset to the projection, kept across space switches and reflections (undone by the opposite offset)
+   void ApplyViewJitter(const float xpixoff, const float ypixoff) { m_activeView->ApplyViewJitter(xpixoff, ypixoff); }
+   const ModelViewProj& GetMVP() const { return m_activeView->GetMVP(); }
    Vertex3Ds Unproject(const int width, const int height, const Vertex3Ds& point) const { return m_activeView->Unproject(width, height, point); }
    Vertex3Ds Get3DPointFrom2D(const int width, const int height, const Vertex2D& p, float z) { return m_activeView->Get3DPointFrom2D(width, height, p, z); }
-   Vertex2D BackdropToClip(const Vertex2D& pos) const
-   {
-      return m_activeView->BackdropToClip(pos);
-   } // Maps a point in desktop backdrop coordinates (0..EDITOR_BG_WIDTH, 0..EDITOR_BG_HEIGHT) to clip space, going through the editor's orthographic camera when editing the backdrop in the live editor, or to the full render target otherwise
+   // Maps a point in desktop backdrop coordinates (0..EDITOR_BG_WIDTH, 0..EDITOR_BG_HEIGHT) to clip space, going through the editor's orthographic camera when editing the backdrop in the live editor, or to the full render target otherwise
+   Vertex2D BackdropToClip(const Vertex2D& pos) const { return m_activeView->BackdropToClip(pos); }
 
    void MarkShaderDirty()
    {
@@ -154,11 +159,11 @@ public:
             return true;
       return false;
    } // True while the static parts prerender is still accumulating samples (any view or any render probe)
-   unsigned int GetNPrerenderTris() const { return m_activeView->m_statsDrawnStaticTriangles; }
+   unsigned int GetNPrerenderTris() const { return m_activeView->GetDrawnStaticTriangles(); }
 
    using ShadeMode = RenderView::ShadeMode;
-   void SetShadeMode(ShadeMode mode) { m_activeView->m_shadeMode = mode; };
-   ShadeMode GetShadeMode() const { return m_activeView->m_shadeMode; };
+   void SetShadeMode(ShadeMode mode) { m_activeView->SetShadeMode(mode); };
+   ShadeMode GetShadeMode() const { return m_activeView->GetShadeMode(); };
 
    void Render3DScene(); // Records the passes of a full frame rendering the 3D scene to the output backbuffer
    void RenderUIScene(); // Records a frame containing only the LiveUI (used while the initial table content is being loaded)
@@ -189,12 +194,17 @@ public:
    int GetAncillaryWindowRotation(VPXWindowId window) const;
    void SetAncillaryWindowRotation(VPXWindowId window, int clockwiseDegrees);
    // Content rotation of an ancillary output: an output embedded in the playfield window also turns with the playfield
-   int GetAncillaryContentRotation(VPXWindowId window, const VPX::RenderOutput& output) const;
+   int GetAncillaryContentRotation(VPXWindowId window, const VPX::RenderOutput& output);
    // Playfield view rotation in the window hosting embedded outputs, to the nearest quarter turn, in clockwise degrees
-   int GetEmbeddedOutputRotation() const;
+   int GetEmbeddedOutputRotation();
+   bool IsAncillaryWindowRendered(VPXWindowId window) const { return m_ancillaryWndRendered[window].load(std::memory_order_relaxed); } // Also read by the attract capture, from the game thread
    // Area drawn by the window's renderer on the last frame, normalized to the output (left, top, right, bottom), empty (right <= left) if none
    const vec4& GetAncillaryContentBounds(VPXWindowId window) const { return m_ancillaryContentBounds[window]; }
    void ResetAncillaryContentBounds(VPXWindowId window) { m_ancillaryContentBounds[window] = vec4(0.f, 0.f, 0.f, 0.f); }
+   RenderTarget* GetCaptureAncillaryTarget(VPXWindowId window) const { return m_captureAncillaryRT[window].get(); }
+   RenderTarget* EnableCaptureAncillaryOutput(VPXWindowId window, int width, int height);
+   RenderTarget* EnableCapturePlayfieldOutput(int width, int height, int uiRotationQuarterTurns);
+   RenderTarget* GetCapturePlayfieldTarget() const { return m_capturePlayfieldRT.get(); }
 
    // 'unmirror' flips the display content back in mirror mode so that it stays readable. Only for displays that are scene objects of their
    // own (e.g. flashers): ancillary renderer content is flipped as a whole (see Flasher::Render) and backdrop displays are not mirrored
@@ -213,6 +223,8 @@ public:
       ITexManCacheable* const glassTex, const vec4& glassArea, const vec3& glassAmbient, const bool unmirror = false);
    void DrawStatics();
    void DrawDynamics(bool onlyBalls);
+   // Table parts in submission order: desktop backdrop overlays last (see the implementation)
+   vector<IEditable*> GetPartsInRenderOrder() const;
    void DrawSprite(const float posx, const float posy, const float width, const float height, const COLORREF color, const std::shared_ptr<const Sampler>& tex, const float intensity,
       const bool backdrop = false);
    void DrawWireframe(IEditable* const renderable, const vec4& fillColor, const vec4& edgeColor, bool withDepthMask);
@@ -245,8 +257,13 @@ public:
 
    void SetTable(PinTable* table); // Rebind to a new table (currently limited to base table / live copy swaps)
 
-   RenderProbe::ReflectionMode GetMaxReflectionMode() const;
-   int GetAOMode() const; // 0=Off, 1=Static, 2=Dynamic
+   RenderProbe::ReflectionMode GetMaxReflectionMode() const; // Effective reflection mode (user selected mode adapted to the active render pipeline)
+   RenderProbe::ReflectionMode GetPFReflectionMode() const { return m_maxReflectionMode; } // User selected reflection mode
+   void SetPFReflectionMode(RenderProbe::ReflectionMode mode);
+
+   int GetAOMode() const; // 0=Off, 1=Static, 2=Dynamic (effective mode, also accounts for table/display capabilities)
+   int GetSelectedAOMode() const { return m_disableAO ? 0 : (m_dynamicAO ? 2 : 1); } // User selected AO mode
+   void SetAOMode(int mode); // 0=Disabled, 1=Static, 2=Dynamic
 
    bool UseAnisoFiltering() const;
    void SetAnisoFiltering(bool enable);
@@ -334,6 +351,12 @@ public:
    bool m_overwriteBallImages = false;
    std::shared_ptr<BaseTexture> m_ballImage = nullptr;
    std::shared_ptr<BaseTexture> m_decalImage = nullptr;
+   string m_ballImagePath; // Files of the overwrite images in use (may differ from the saved settings while edited)
+   string m_decalImagePath;
+   // Changes the overwrite ball images live. Balls cache raw texture pointers: they are resolved again, and the replaced
+   // textures are kept until the next 3D scene, as draws already recorded for the current frame may still use them.
+   void SetBallImageOverride(const bool overwrite, const string& ballImagePath, const string& decalImagePath);
+   vector<std::shared_ptr<BaseTexture>> m_retiredBallImages; // Replaced overwrite images, released by the next Render3DScene
    bool m_ballAntiStretch = false;
    bool IsBallLightingDisabled() const;
    void DisableBallLighting(bool disableLightingForBalls);
@@ -369,15 +392,12 @@ public:
 
    ToneMapper m_toneMapper = TM_AGX;
    bool m_HDRforceDisableToneMapper = true;
+   int m_HDRHighlightMapping = 0; // Player.HDRHighlightMapping, used when m_HDRforceDisableToneMapper: 0 = legacy spline, 1/2 = BT.2390 based mapping per R'G'B' component/hue preserving on max(R,G,B)
    float m_exposure = 1.f;
 
    CGpuProfiler m_gpu_profiler;
 
    RenderDevice* m_renderDevice = nullptr;
-
-   // free-camera-mode-fly-around parameters
-   Vertex3Ds m_cam = Vertex3Ds(0.f, 0.f, 0.f);
-   float m_inc = 0.f;
 
    StereoMode m_stereo3D;
    bool m_stereo3Denabled;
@@ -431,10 +451,13 @@ private:
    void DrawEmbeddedQuad(RenderTarget* outputRT, int x, int y, int w, int h, float r, float g, float b);
    void RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput& output, RenderTarget* embedRT, const vector<AncillaryRendererDef>& ancillaryWndRenderers);
    std::unique_ptr<RenderTarget> m_ancillaryWndHdrRT[VPXWindowId::VPXWINDOW_Topper + 1];
-   bool m_ancillaryWndRendered[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // Whether a renderer claimed the window on the last frame
+   std::unique_ptr<RenderTarget> m_ancillaryWndSdrRT[VPXWindowId::VPXWINDOW_Topper + 1]; // sRGB composition of OM_WINDOW outputs with a HDR backbuffer, converted to it afterwards
+   std::unique_ptr<RenderTarget> m_captureAncillaryRT[VPXWindowId::VPXWINDOW_Topper + 1]; // OM_CAPTURE targets, owned for the whole capture session
+   std::unique_ptr<RenderTarget> m_capturePlayfieldRT; // Offscreen playfield output for media captures
+   std::atomic<bool> m_ancillaryWndRendered[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // Whether a renderer claimed the window on the last frame
    bool m_ancillaryWndAdjusted[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // Whether the window's display settings page was open on the last frame
-   uint32_t m_ancillaryWndShowTime[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // msec() of the last lazy show (a demotion is only repaired shortly after it)
-   int64_t m_ancillaryWndNextRenderTime[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // usec() deadline of the next OM_WINDOW render pass (per display refresh rate throttling)
+   uint64_t m_ancillaryWndShowTime[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // SDL_GetTicks() of the last lazy show (a demotion is only repaired shortly after it)
+   int64_t m_ancillaryWndNextRenderTime[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // Deadline (us, SDL_GetTicksNS time base) of the next OM_WINDOW render pass (per display refresh rate throttling)
    RenderTarget* m_ancillaryWndLastRT[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // Backbuffer of the last OM_WINDOW render pass; a change (swapchain recreation) forces a render
    int m_ancillaryWndRotation[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // Live rotation of the window content, in clockwise degrees
    vec4 m_ancillaryContentBounds[VPXWindowId::VPXWINDOW_Topper + 1] = {}; // See GetAncillaryContentBounds
@@ -456,6 +479,7 @@ private:
    // Owned through the unique_ptr members; m_renderViews is the non-owning render order registry.
    std::unique_ptr<RenderView> m_primaryView;
    std::unique_ptr<RenderView> m_vrMirrorView;
+   std::unique_ptr<RenderView> m_captureUIView; // Capture progress UI surface (the primary view is the offscreen scene capture in capture sessions)
    std::vector<std::unique_ptr<RenderView>> m_extraViews;
    std::vector<RenderView*> m_renderViews;
    std::vector<std::unique_ptr<RenderView>> m_deadViews; // Released views kept alive until the next frame's record starts
@@ -485,17 +509,14 @@ public:
    void SetVisualNudgeStrength(float strength) { m_visualNudgeStrength = strength; }
 
 private:
+   void SetupEnvironmentMap(); // (Re)compute the environment map sampler and radiance of the table (called from ctor and SetTable)
    void ApplyTableSettings(); // (Re)load the cached table settings (called from ctor and SetTable)
 
    float m_visualNudgeStrength; // whether to shake the table/screen during nudges and how much
 
    Texture* m_tonemapLUT = nullptr;
 
-#if defined(ENABLE_DX9) || defined(__OPENGLES__) || defined(__APPLE__) || defined(__EMSCRIPTEN__) || (defined(__ANDROID__) && defined(ENABLE_XR))
    std::shared_ptr<BaseTexture> m_envRadianceTexture = nullptr;
-#else
-   RenderTarget* m_envRadianceTexture = nullptr;
-#endif
 
    // Segment display rendering, one atlas pair per SegmentFamily and segment layout
    struct SegDisplayAtlas
@@ -528,4 +549,5 @@ public:
 
 // Tonemapping parameter helpers shared by the scene tonemapper (RenderView) and the ancillary window HDR output path (Renderer)
 void PrecompSplineTonemap(const float displayMaxLum, float out[6]);
+void PrecompBT2390Tonemap(const float displayMaxLum, float out[5]);
 void PrecompAgXTonemap(float out[4]);

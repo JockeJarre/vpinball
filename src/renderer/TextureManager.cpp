@@ -10,6 +10,79 @@
 #include "TextureCompressor.h"
 #endif
 
+namespace
+{
+// The live texture managers, notified of destroyed textures. Never freed: textures may be destroyed during static destruction
+struct ManagerRegistry
+{
+   std::mutex mutex;
+   vector<TextureManager*> managers;
+};
+ManagerRegistry& GetManagerRegistry()
+{
+   static ManagerRegistry* const registry = new ManagerRegistry();
+   return *registry;
+}
+}
+
+TextureManager::TextureManager(RenderDevice& rd)
+   : m_rd(rd)
+{
+   ManagerRegistry& registry = GetManagerRegistry();
+   const std::lock_guard lock(registry.mutex);
+   registry.managers.push_back(this);
+}
+
+TextureManager::~TextureManager()
+{
+   {
+      ManagerRegistry& registry = GetManagerRegistry();
+      const std::lock_guard lock(registry.mutex);
+      std::erase(registry.managers, this);
+   }
+   UnloadAll();
+}
+
+void TextureManager::OnTextureDestroyed(const uint64_t liveHash)
+{
+   ManagerRegistry& registry = GetManagerRegistry();
+   const std::lock_guard lock(registry.mutex);
+   for (TextureManager* const manager : registry.managers)
+   {
+      const std::lock_guard destroyedLock(manager->m_destroyedMutex);
+      manager->m_destroyed.push_back(liveHash);
+      manager->m_hasDestroyed.store(true, std::memory_order_release);
+   }
+}
+
+void TextureManager::PurgeDestroyed()
+{
+   if (!m_hasDestroyed.load(std::memory_order_acquire))
+      return;
+   vector<uint64_t> destroyed;
+   {
+      const std::lock_guard destroyedLock(m_destroyedMutex);
+      destroyed.swap(m_destroyed);
+      m_hasDestroyed.store(false, std::memory_order_relaxed);
+   }
+   // Erasing an entry may destroy its pending upload, which notifies again: m_destroyedMutex must not be held here
+   for (const uint64_t hash : destroyed)
+   {
+      const Iter it = m_map.find(hash);
+      if (it == m_map.end())
+         continue;
+#if defined(ENABLE_BGFX)
+      for (const size_t bytes : it->second.gpuBytes)
+         if (bytes > 0)
+         {
+            m_managedBytes -= static_cast<int64_t>(bytes);
+            m_pendingFree.emplace_back(m_statsFrame, static_cast<int64_t>(bytes));
+         }
+#endif
+      m_map.erase(it);
+   }
+}
+
 std::shared_ptr<const BaseTexture> TextureManager::LoadBitmapCC(ITexManCacheable* memtex, const bool resizeOnLowMem, const bool allowCompression,
    const std::function<bool()>& isCompressionDiscarded) const
 {
@@ -43,6 +116,7 @@ void TextureManager::EndLoading(const vector<Texture*>& tableImages) const
 std::shared_ptr<Sampler> TextureManager::LoadTexture(ITexManCacheable* const memtex, const bool force_linear_rgb, const bool markUsed)
 {
    const std::lock_guard lock(m_mapMutex);
+   PurgeDestroyed();
    const uint64_t hash = memtex->GetLiveHash();
    const SamplerVariant variant = SamplerVariantOf(force_linear_rgb);
    Iter it = m_map.find(hash);
@@ -107,6 +181,22 @@ std::shared_ptr<Sampler> TextureManager::LoadTexture(ITexManCacheable* const mem
    return sampler;
 }
 
+std::shared_ptr<Sampler> TextureManager::LoadPinnedTexture(ITexManCacheable* const memtex)
+{
+   {
+      const std::lock_guard lock(m_mapMutex);
+      Iter it = m_map.find(memtex->GetLiveHash());
+      if (it == m_map.end())
+      {
+         MapEntry entry;
+         entry.tex = memtex;
+         it = m_map.emplace(memtex->GetLiveHash(), std::move(entry)).first;
+      }
+      it->second.pinned = true;
+   }
+   return LoadTexture(memtex, false);
+}
+
 void TextureManager::AddPendingUpload(ITexManCacheable* memtex, std::shared_ptr<const BaseTexture> bitmap)
 {
    const std::lock_guard lock(m_mapMutex);
@@ -137,9 +227,10 @@ void TextureManager::AddPlaceHolder(ITexManCacheable* memtex)
    }
 }
 
-vector<ITexManCacheable*> TextureManager::GetUsedTextures() const
+vector<ITexManCacheable*> TextureManager::GetUsedTextures()
 {
    const std::lock_guard lock(m_mapMutex);
+   PurgeDestroyed();
    std::vector<ITexManCacheable*> keys;
    for (const auto& it : m_map)
       if (it.second.used && !it.second.isPlaceHolder)
@@ -190,6 +281,11 @@ void TextureManager::UnloadAll()
 {
    const std::lock_guard lock(m_mapMutex);
    m_map.clear();
+   {
+      const std::lock_guard destroyedLock(m_destroyedMutex);
+      m_destroyed.clear();
+      m_hasDestroyed.store(false, std::memory_order_relaxed);
+   }
 #if defined(ENABLE_BGFX)
    m_compressor = nullptr;
    m_managedBytes = 0; // m_pendingFree is kept as the deferred destroys still reach the driver
@@ -254,7 +350,7 @@ bool TextureManager::MakeRoom(const size_t needed)
    for (Iter it = m_map.begin(); it != m_map.end(); ++it)
    {
       const MapEntry& entry = it->second;
-      if (!entry.isPlaceHolder && entry.lastUsedFrame + kEvictGraceFrames < m_statsFrame && (entry.samplers[VARIANT_SRGB] || entry.samplers[VARIANT_LINEAR]))
+      if (!entry.isPlaceHolder && !entry.pinned && entry.lastUsedFrame + kEvictGraceFrames < m_statsFrame && (entry.samplers[VARIANT_SRGB] || entry.samplers[VARIANT_LINEAR]))
          victims.emplace_back(entry.lastUsedFrame, it);
    }
    std::sort(victims.begin(), victims.end(), [](const auto& a, const auto& b) { return a.first < b.first; }); // Least recently used first
@@ -288,7 +384,7 @@ std::shared_ptr<Sampler> TextureManager::CreateSampler(MapEntry& entry, const Sa
    size_t est = bitmap->GetEstimatedGPUSize();
    entry.fullBytes[variant] = 0;
 
-   if (!MakeRoom(est))
+   if (!entry.pinned && !MakeRoom(est))
    {
       // Out of budget even after evicting: try a downsized decode before degrading to the fallback texture.
       // Half of the loaded size, not of the declared size, which is larger when capped by the max texture dimension setting
@@ -321,7 +417,7 @@ std::shared_ptr<Sampler> TextureManager::CreateSampler(MapEntry& entry, const Sa
 void TextureManager::NotifyPressure()
 {
    PLOGW << "GPU memory budget reached: " << (m_gpuMemUsed >> 20) << " / " << (m_gpuMemBudget >> 20) << " MB used, " << (m_managedBytes >> 20) << " MB of managed textures";
-   const uint32_t now = msec();
+   const uint64_t now = SDL_GetTicks();
    if (now < m_pressureNotifCooldown || !m_notify)
       return;
    m_pressureNotifCooldown = now + 30 * 1000; // Rate limit the notifications

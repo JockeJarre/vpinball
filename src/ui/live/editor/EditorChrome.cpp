@@ -4,6 +4,7 @@
 #include "EditorChrome.h"
 #include "BlueprintPane.h"
 #include "EditorTheme.h"
+#include "ops/CurveEditOp.h"
 #include "ops/SetOriginOp.h"
 #include "ui/live/IconsLucide.h"
 #include "ViewportPane.h" // GetTargetViewport() (View menu camera actions, status bar hints)
@@ -115,8 +116,17 @@ void EditorChrome::RenderMenuBar()
          if (ImGui::MenuItem(ICON_LC_UPLOAD " Export Selection to a VPZ Pack...", nullptr, false, editor.CanExportPartSelection()))
             editor.ExportPartSelection();
          ImGui::Separator();
-         if (ImGui::MenuItem(ICON_LC_PLAY " Play", "F5", false, !editor.m_table->IsLocked()))
+         if (ImGui::MenuItem(ICON_LC_RECTANGLE_HORIZONTAL " Play (Desktop)", "F5", false, !editor.m_table->IsLocked()))
             editor.PlayTest();
+         if (ImGui::MenuItem(ICON_LC_RECTANGLE_VERTICAL " Play (Cabinet)", nullptr, false, !editor.m_table->IsLocked()))
+            editor.PlayTestCabinet();
+#ifdef ENABLE_XR
+         if (ImGui::MenuItem(ICON_LC_RECTANGLE_GOGGLES " Play (VR)", "Shift+F5", false, !editor.m_table->IsLocked() && editor.IsVRHeadsetAvailable()))
+            editor.PlayTestVR();
+#endif
+         ImGui::Separator();
+         if (ImGui::MenuItem(ICON_LC_SQUARE_PEN " Tweak Edit", "F7", false, !editor.m_table->IsLocked()))
+            editor.TweakTest();
          ImGui::Separator();
          if (ImGui::MenuItem(ICON_LC_X " Quit"))
             editor.RequestClose(Player::CS_CLOSE_APP);
@@ -284,6 +294,8 @@ void EditorChrome::RenderMenuBar()
             editor.CreateCollection(true);
          if (ImGui::MenuItem(ICON_LC_MOUSE_POINTER_2 " Edit Points", "Tab", false, editor.CanEnterPointEdit()))
             editor.EnterPointEditMode();
+         if (editor.m_pointEditPart != nullptr)
+            CurveEditOp::RenderMenuItems(editor, true); // Point edit mode tools (bevel,...), labels aligned with the icon'd items
          ImGui::Separator();
          if (ImGui::BeginMenu(ICON_LC_CIRCLE_DOT " Set Origin"))
          {
@@ -300,21 +312,29 @@ void EditorChrome::RenderMenuBar()
       }
       if (!editor.IsInspectMode() && ImGui::BeginMenu("Tools"))
       {
-         if (ImGui::BeginMenu(ICON_LC_LIGHTBULB " Light States"))
+         if (ImGui::BeginMenu(ICON_LC_LIGHTBULB " Light States", !editor.m_table->IsLocked()))
          {
             // The editor does not run the table script (which usually sets the lamp states): set the light state of the table or of a collection here
-            // (same update as the State property: persisted value + emitted intensity + live play state)
-            const auto setStates = [](const vector<IEditable *> &parts, const float state)
+            // (same update as the State property: persisted value + emitted intensity + live play state), as one undo step
+            const auto setStates = [&editor](const vector<IEditable *> &parts, const float state, const char *stateName)
             {
+               vector<Light *> lights;
                for (IEditable *const part : parts)
                   if (part->GetItemType() == eItemLight && !part->IsUILocked())
-                  {
-                     Light *const light = static_cast<Light *>(part);
-                     light->m_d.m_state = state;
-                     light->m_currentIntensity = light->m_d.m_intensity * light->m_d.m_intensity_scale * light->m_d.m_state;
-                     light->m_currentFilamentTemperature = bulb_emission_to_filament_temperature(state);
-                     light->setInPlayState(state > 1.f ? (float)LightStateBlinking : state);
-                  }
+                     lights.push_back(static_cast<Light *>(part));
+               if (lights.empty())
+                  return; // No empty undo step
+               editor.m_undo.BeginUndo();
+               for (Light *const light : lights)
+               {
+                  editor.m_undo.MarkForUndo(light);
+                  light->m_d.m_state = state;
+                  light->m_currentIntensity = light->m_d.m_intensity * light->m_d.m_intensity_scale * light->m_d.m_state;
+                  light->m_currentFilamentTemperature = bulb_emission_to_filament_temperature(state);
+                  light->setInPlayState(state > 1.f ? (float)LightStateBlinking : state);
+               }
+               editor.m_undo.SetLabel("Light States: "s + stateName);
+               editor.m_undo.EndUndo();
             };
             const float states[] = { 0.f, 0.706f, 1.f };
             const char *stateNames[] = { "Off", "0.706 (lamp top)", "On" };
@@ -322,7 +342,7 @@ void EditorChrome::RenderMenuBar()
             {
                for (int i = 0; i < 3; i++)
                   if (ImGui::MenuItem(stateNames[i]))
-                     setStates(editor.m_table->GetParts(), states[i]);
+                     setStates(editor.m_table->GetParts(), states[i], stateNames[i]);
                ImGui::EndMenu();
             }
             for (auto *const collection : editor.m_table->GetCollections())
@@ -334,13 +354,15 @@ void EditorChrome::RenderMenuBar()
                {
                   for (int i = 0; i < 3; i++)
                      if (ImGui::MenuItem(stateNames[i]))
-                        setStates(collection->GetParts(), states[i]);
+                        setStates(collection->GetParts(), states[i], stateNames[i]);
                   ImGui::EndMenu();
                }
             }
             ImGui::EndMenu();
          }
          ImGui::Separator();
+         if (ImGui::MenuItem(ICON_LC_SEARCH " Audit & Fix..."))
+            editor.m_auditDialog.Show();
          if (ImGui::MenuItem(ICON_LC_EYE " Inspect Renderer..."))
             editor.m_inspectionModal.Show();
          ImGui::EndMenu();
@@ -426,21 +448,53 @@ void EditorChrome::RenderMenuBar()
          ImGui::SameLine();
       }
       ImGui::EndDisabled();
+      const float itemSpacing = ImGui::GetStyle().ItemSpacing.x;
       float buttonWidth = 0.f;
       if (editor.IsInspectMode())
-         buttonWidth += IconButtonInkSize(ICON_LC_REPLY).x;
+         buttonWidth += IconButtonInkSize(ICON_LC_REPLY).x + itemSpacing;
+      buttonWidth += IconButtonInkSize(ICON_LC_MINUS).x + itemSpacing;
       buttonWidth += IconButtonInkSize(ICON_LC_X).x;
-      // Play button, centered in the free space left between the layout buttons and the close buttons
-      const float playWidth = IconButtonInkSize(ICON_LC_PLAY).x;
+      // Playtest actions, centered in the free space left between the layout buttons and the close buttons
+      const float playDesktopWidth = IconButtonInkSize(ICON_LC_RECTANGLE_HORIZONTAL).x + itemSpacing;
+      const float playCabinetWidth = IconButtonInkSize(ICON_LC_RECTANGLE_VERTICAL).x + itemSpacing;
+#ifdef ENABLE_XR
+      const float playVRWidth = IconButtonInkSize(ICON_LC_RECTANGLE_GOGGLES).x + itemSpacing;
+#else
+      const float playVRWidth = 0.f;
+#endif
+      const float separatorWidth = 1.f + itemSpacing;
+      const float tweakWidth = IconButtonInkSize(ICON_LC_SQUARE_PEN).x;
+      const float playtestsWidth = playDesktopWidth + playCabinetWidth + playVRWidth + separatorWidth + tweakWidth;
       const float freeWidth = ImGui::GetContentRegionAvail().x - buttonWidth;
-      if (freeWidth > playWidth)
+      if (freeWidth > playtestsWidth)
       {
-         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (freeWidth - playWidth) * 0.5f);
+         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (freeWidth - playtestsWidth) * 0.5f);
          ImGui::BeginDisabled(editor.m_table->IsLocked());
-         if (BarIconButtonInk(ICON_LC_PLAY, "##PlayTest"))
+         if (BarIconButtonInk(ICON_LC_RECTANGLE_HORIZONTAL, "##PlayTestDesktop"))
             editor.PlayTest();
          if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Play test (F5)");
+            ImGui::SetTooltip("Play test in desktop mode (F5)");
+         ImGui::SameLine();
+         if (BarIconButtonInk(ICON_LC_RECTANGLE_VERTICAL, "##PlayTestCabinet"))
+            editor.PlayTestCabinet();
+         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Play test in cabinet mode");
+#ifdef ENABLE_XR
+         ImGui::SameLine();
+         ImGui::BeginDisabled(!editor.IsVRHeadsetAvailable());
+         if (BarIconButtonInk(ICON_LC_RECTANGLE_GOGGLES, "##PlayTestVR"))
+            editor.PlayTestVR();
+         ImGui::EndDisabled();
+         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Play test in VR (Shift+F5)");
+#endif
+         ImGui::SameLine();
+         ImGui::Separator();
+         ImGui::SameLine();
+         if (BarIconButtonInk(ICON_LC_SQUARE_PEN, "##TweakTest"))
+            editor.TweakTest();
+         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Tweak edit (F7)");
          ImGui::EndDisabled();
          ImGui::SameLine();
       }
@@ -454,6 +508,10 @@ void EditorChrome::RenderMenuBar()
          if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Get back to player");
       }
+      if (BarIconButtonInk(ICON_LC_MINUS, "##MinimizeWindow"))
+         editor.m_player->m_playfieldWnd->Minimize();
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Minimize window");
       if (BarIconButtonInk(ICON_LC_X, "##CloseEditor"))
          editor.RequestClose(editor.IsInspectMode() ? Player::CS_STOP_PLAY : Player::CS_CLOSE_APP);
       if (ImGui::IsItemHovered())
@@ -522,7 +580,7 @@ void EditorChrome::RenderPreferences()
                settings.SetEditor_NavFovY(editor.m_navFovY, false);
             }
             static const char *selectionModes[] = { "Edges", "Edges + Tint", "Hidden" };
-            if (ImGui::BeginCombo("Selection Display", selectionModes[editor.m_navSelectionDisplay]))
+            if (const MenuPopupPadding comboPad; ImGui::BeginCombo("Selection Display", selectionModes[editor.m_navSelectionDisplay]))
             {
                for (int i = 0; i < 3; i++)
                   if (ImGui::Selectable(selectionModes[i], editor.m_navSelectionDisplay == i))

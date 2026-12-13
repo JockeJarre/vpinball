@@ -17,6 +17,29 @@
 #pragma comment(lib, "dxgi.lib")
 #endif
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX && !defined(__LIBVPINBALL__)
+#define VPX_MACOS_EDR
+// Objective-C runtime, called from C++ like in XRMetalBackend.h
+extern "C" void objc_msgSend(void);
+extern "C" void* sel_registerName(const char* str);
+
+// Current EDR headroom of the screen showing the window ([[nsWindow screen] maximumExtendedDynamicRangeColorComponentValue]), 0 if not
+// available. AppKit: main thread only. objc_msgSend also returns double values on arm64 and x86_64 (objc_msgSend_fpret is i386 only).
+static float GetCurrentEDRHeadroom(SDL_Window* const wnd)
+{
+   void* const nsWindow = SDL_GetPointerProperty(SDL_GetWindowProperties(wnd), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+   if (nsWindow == nullptr)
+      return 0.f;
+   void* const screen = reinterpret_cast<void* (*)(void*, void*)>(objc_msgSend)(nsWindow, sel_registerName("screen"));
+   if (screen == nullptr)
+      return 0.f;
+   return static_cast<float>(reinterpret_cast<double (*)(void*, void*)>(objc_msgSend)(screen, sel_registerName("maximumExtendedDynamicRangeColorComponentValue")));
+}
+#endif
+#endif
+
 #ifdef __LIBVPINBALL__
 #include "lib/src/VPinballLib.h"
 #endif
@@ -49,6 +72,22 @@ static int GetPixelFormatDepth(SDL_PixelFormat format)
    }
 }
 
+#ifdef _WIN32
+// Disables the visual feedback Windows draws for touch and pen contacts, saving a frame of latency on touch displays (lost with the
+// move to SDL windows, which only disable palm rejection and system gestures). Loaded dynamically (Windows 8+), winuser.h FEEDBACK_TYPE values
+static void DisableTouchFeedback(HWND hwnd)
+{
+   using SetWindowFeedbackSettingFn = BOOL(WINAPI*)(HWND, int, DWORD, UINT32, const VOID*);
+   static const auto setFeedback = reinterpret_cast<SetWindowFeedbackSettingFn>(GetProcAddress(GetModuleHandle(TEXT("user32.dll")), "SetWindowFeedbackSetting"));
+   if (setFeedback == nullptr || hwnd == nullptr)
+      return;
+   constexpr BOOL enabled = FALSE;
+   // FEEDBACK_TOUCH_CONTACTVISUALIZATION (1) to FEEDBACK_GESTURE_PRESSANDTAP (11): touch, pen and gesture feedbacks
+   for (int feedback = 1; feedback <= 11; feedback++)
+      setFeedback(hwnd, feedback, 0, sizeof(enabled), &enabled);
+}
+#endif
+
 Window::Window(const int width, const int height)
    : m_windowId(VPXWindowId::VPXWINDOW_Playfield)
    , m_isVR(true)
@@ -65,15 +104,19 @@ Window::Window(const int width, const int height)
    m_sdrWhitePoint = 1.f;
    m_hdrHeadRoom = 1.f;
    m_wcgDisplay = false;
-   m_wcgBackbuffer = false;
+   m_backBufferColorSpace = BackBufferColorSpace::SRGB;
    m_backBuffer = nullptr;
 }
 
-Window::Window(const string& title, const Settings& settings, VPXWindowId windowId)
+Window::Window(const string& title, const Settings& settings, VPXWindowId windowId, bool allowOversized, int overridePixelWidth, int overridePixelHeight, bool forceWindowed)
    : m_windowId(windowId)
    , m_isVR(false)
 {
-   m_windowMode = g_isMobile ? WindowMode::BorderlessFullscreen : static_cast<WindowMode>(settings.GetWindow_FullScreen(m_windowId));
+#ifdef __EMSCRIPTEN__
+   m_windowMode = WindowMode::Windowed;
+#else
+   m_windowMode = g_isMobile ? WindowMode::BorderlessFullscreen : forceWindowed ? WindowMode::Windowed : static_cast<WindowMode>(settings.GetWindow_FullScreen(m_windowId));
+#endif
    
    // Both fullscreen and windowed modes are anchored to a user selected display
    const string configuredDisplay = settings.GetWindow_Display((int)m_windowId);
@@ -139,20 +182,25 @@ Window::Window(const string& title, const Settings& settings, VPXWindowId window
       }
       else
       {
-         m_width = static_cast<int>(roundf(static_cast<float>(settings.GetWindow_Width(m_windowId)) / selectedDisplay.videomode.pixelDensity));
-         m_height = static_cast<int>(roundf(static_cast<float>(settings.GetWindow_Height(m_windowId)) / selectedDisplay.videomode.pixelDensity));
+         const int requestedWidth = overridePixelWidth > 0 ? overridePixelWidth : settings.GetWindow_Width(m_windowId);
+         const int requestedHeight = overridePixelHeight > 0 ? overridePixelHeight : settings.GetWindow_Height(m_windowId);
+         m_width = static_cast<int>(roundf(static_cast<float>(requestedWidth) / selectedDisplay.videomode.pixelDensity));
+         m_height = static_cast<int>(roundf(static_cast<float>(requestedHeight) / selectedDisplay.videomode.pixelDensity));
       }
 
-      // Constrain window to screen
-      if (m_width > selectedDisplay.videomode.width)
+      // Constrain window to screen, except for offscreen capture surfaces
+      if (!allowOversized)
       {
-         m_height = (m_height * selectedDisplay.videomode.width) / m_width;
-         m_width = selectedDisplay.videomode.width;
-      }
-      if (m_height > selectedDisplay.videomode.height)
-      {
-         m_width = (m_width * selectedDisplay.videomode.height) / m_height;
-         m_height = selectedDisplay.videomode.height;
+         if (m_width > selectedDisplay.videomode.width)
+         {
+            m_height = (m_height * selectedDisplay.videomode.width) / m_width;
+            m_width = selectedDisplay.videomode.width;
+         }
+         if (m_height > selectedDisplay.videomode.height)
+         {
+            m_width = (m_width * selectedDisplay.videomode.height) / m_height;
+            m_height = selectedDisplay.videomode.height;
+         }
       }
       wnd_x += (selectedDisplay.videomode.width - m_width) / 2;
       wnd_y += (selectedDisplay.videomode.height - m_height) / 2;
@@ -180,12 +228,12 @@ Window::Window(const string& title, const Settings& settings, VPXWindowId window
    }
 
    // Create the window
-   assert(selectedDisplay.left <= wnd_x);
-   assert(selectedDisplay.top <= wnd_y);
-   assert(fullscreenDisplayMode || (m_width > 0 && m_width <= selectedDisplay.videomode.width));
-   assert(fullscreenDisplayMode || (m_height > 0 && m_height <= selectedDisplay.videomode.height));
-   assert(fullscreenDisplayMode || (wnd_x + m_width) <= (selectedDisplay.left + selectedDisplay.videomode.width));
-   assert(fullscreenDisplayMode || (wnd_y + m_height) <= (selectedDisplay.top + selectedDisplay.videomode.height));
+   assert(allowOversized || selectedDisplay.left <= wnd_x);
+   assert(allowOversized || selectedDisplay.top <= wnd_y);
+   assert(fullscreenDisplayMode || allowOversized || (m_width > 0 && m_width <= selectedDisplay.videomode.width));
+   assert(fullscreenDisplayMode || allowOversized || (m_height > 0 && m_height <= selectedDisplay.videomode.height));
+   assert(fullscreenDisplayMode || allowOversized || (wnd_x + m_width) <= (selectedDisplay.left + selectedDisplay.videomode.width));
+   assert(fullscreenDisplayMode || allowOversized || (wnd_y + m_height) <= (selectedDisplay.top + selectedDisplay.videomode.height));
    SDL_PropertiesID props;
    if (g_isMobile && g_isIOS) // Window is already externally created
    {
@@ -252,6 +300,11 @@ Window::Window(const string& title, const Settings& settings, VPXWindowId window
       SDL_DestroyProperties(props);
    }
 
+   #ifdef _WIN32
+      if (m_nwnd != nullptr)
+         DisableTouchFeedback(GetNativeHWND());
+   #endif
+
    // On Wayland applications may not position windows themselves, so the drag support of
    // the display settings UI (see Player::ProcessOSMessages) cannot work; declaring the
    // undecorated floating ancillary windows draggable lets the window manager move them
@@ -276,15 +329,38 @@ Window::Window(const string& title, const Settings& settings, VPXWindowId window
       m_pixelDensity = 1.f;
    }
 
-   // Needs to happen after the fullscreen switch: SDL derives all three from the display the window is on, and
-   // a window that has not been placed yet, may report HDR as disabled. NOTE: These are a snapshot, as
-   // SDL_EVENT_WINDOW_HDR_STATE_CHANGED is not handled yet, so toggling HDR in the OS,etc, needs a VPX/player restart
+   // Needs to happen after the fullscreen switch: SDL derives all three from the display the window is on, and a window that has not
+   // been placed yet, may report HDR as disabled. The HDR mode is kept (switching it would need to recreate the swapchains, so needs a
+   // restart), while the SDR white point and HDR headroom are kept up to date (see UpdateHDRProperties)
    props = SDL_GetWindowProperties(m_nwnd);
    m_wcgDisplay = SDL_GetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
    m_sdrWhitePoint = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f);
    m_hdrHeadRoom = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f);
+   // Wayland: SDL takes the HDR state of a window from the compositor's preferred image description for its surface, which sway and KWin
+   // only report as HDR once the window is shown, so after the swapchain format and colorspace were selected. The HDR state of the display
+   // is known since SDL init, so use it instead. SDL does not expose the display headroom: until the window values arrive
+   // (SDL_EVENT_WINDOW_HDR_STATE_CHANGED, see UpdateHDRProperties), use the ones SDL then reports (PQ reference levels: 203 nits white, 10000 nits peak).
+   // Note: SDL does not update this display state if the HDR mode is switched after SDL init.
+   // TODO SDL (3.4.22) derives the Wayland headroom from the nominal range of the transfer function (PQ: 10000 / 203 = 49.26), ignoring the
+   //      display peak sent by the compositor (target_luminance of wp_image_description_info_v1): the tonemapping then targets 10000 nits,
+   //      leaving the highlight compression (or clipping) to the display. Needs a fix within SDL
+   if (!m_wcgDisplay && SDL_GetCurrentVideoDriver() == "wayland"sv)
+   {
+      if (const SDL_DisplayID display = SDL_GetDisplayForWindow(m_nwnd);
+         display != 0 && SDL_GetBooleanProperty(SDL_GetDisplayProperties(display), SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false))
+      {
+         m_wcgDisplay = true;
+         if (m_hdrHeadRoom <= 1.f)
+         {
+            m_sdrWhitePoint = (float)(203. / 80.);
+            m_hdrHeadRoom = (float)(10000. / 203.);
+         }
+         PLOGI << "Window #" << static_cast<int>(m_windowId) << ": HDR state not yet reported for the window by the Wayland compositor, using the one of its display (HDR on)";
+      }
+   }
+   m_reportedHDREnabled = m_wcgDisplay;
 
-   if (auto icon = BaseTexture::CreateFromFile(g_app->m_fileLocator.GetAppPath(FileLocator::AppSubFolder::Assets, "vpinball.png")); icon)
+   if (auto icon = BaseTexture::CreateFromFile(g_app->m_fileLocator.GetAppPath(FileLocator::AppSubFolder::Assets, "vpinball.webp")); icon)
    {
       SDL_Surface* pSurface = icon->ToSDLSurface();
       if (pSurface)
@@ -357,6 +433,13 @@ void Window::Show(const bool show)
    }
    else
       SDL_HideWindow(m_nwnd);
+}
+
+void Window::Minimize()
+{
+   if (m_isVR)
+      return;
+   SDL_MinimizeWindow(m_nwnd);
 }
 
 bool Window::IsVisible() const
@@ -519,11 +602,72 @@ Window::DisplayConfig Window::GetDisplayConfig(const string& display)
    return selectedDisplay;
 }
 
-void Window::SetBackBuffer(RenderTarget* rt, const bool wcgBackbuffer)
+void Window::UpdateHDRProperties()
+{
+   if (m_nwnd == nullptr)
+      return;
+   const SDL_PropertiesID props = SDL_GetWindowProperties(m_nwnd);
+   const float sdrWhitePoint = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f);
+   float hdrHeadRoom = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f);
+#ifdef VPX_MACOS_EDR
+   // SDL reports the potential EDR headroom (up to 16 on XDR displays) while the current one is 1.0, which is the case until EDR content
+   // is shown, and only updates it on screen configuration changes. Once our backbuffer is HDR (BGFX enables EDR on its layer), use the
+   // current headroom: what the display can show now, depending on its brightness (down to 1.0, highlights then being clipped at the SDR
+   // white). SDL always reports a SDR white level of 1.0 under macOS
+   if (IsWCGBackBuffer())
+   {
+      if (const float edrHeadroom = GetCurrentEDRHeadroom(m_nwnd); edrHeadroom >= 1.f)
+         hdrHeadRoom = edrHeadroom;
+   }
+#endif
+   // The HDR mode stays the one evaluated at creation (IsWCGDisplay), matching the swapchains which are not recreated: only report a change
+   if (const bool hdrEnabled = SDL_GetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false); hdrEnabled != m_reportedHDREnabled)
+   {
+      m_reportedHDREnabled = hdrEnabled;
+      PLOGW << "Display HDR mode of window '" << SDL_GetWindowTitle(m_nwnd) << "' changed to " << (hdrEnabled ? "on" : "off")
+            << (hdrEnabled != m_wcgDisplay ? ", restart to apply it" : " (back to the mode in use)");
+   }
+   const float prevSdrWhitePoint = m_sdrWhitePoint.exchange(sdrWhitePoint, std::memory_order_relaxed);
+   const float prevHdrHeadRoom = m_hdrHeadRoom.exchange(hdrHeadRoom, std::memory_order_relaxed);
+   if (prevSdrWhitePoint != sdrWhitePoint || prevHdrHeadRoom != hdrHeadRoom)
+   {
+      PLOGD << "HDR properties of window '" << SDL_GetWindowTitle(m_nwnd) << "' updated: SDR white " << GetSDRWhitePoint() * 80.f << " nits, headroom " << hdrHeadRoom;
+   }
+}
+
+float Window::GetSDRWhitePoint() const
+{
+   const float sdrWhitePoint = m_sdrWhitePoint.load(std::memory_order_relaxed);
+#ifdef VPX_MACOS_EDR
+   // macOS EDR is relative: 1.0 is the SDR white at the current brightness, and SDL reports a SDR white level of 1.0 (80 nits in our
+   // units, see the Windows note below). scRGB output (linear, 1.0 is the SDR white) is therefore placed right. HDR10 (PQ, absolute) is
+   // mapped to EDR by macOS: Apple's documented convention for PQ content is a 100 nits reference white mapped to EDR 1.0 (WWDC21 10161
+   // 'Explore HDR rendering with EDR', also HDR10 opticalOutputScale), so the SDR white is placed at 100 nits for a HDR10 backbuffer.
+   // Caveats: Apple documents this for apps converting PQ to EDR themselves, not explicitly for the compositor handling a PQ tagged layer
+   // (to be checked on a Mac: UI white against desktop white). Newer PQ specs use a 203 nits reference white (ITU-R BT.2408). The display
+   // peak derived for the tonemapping is then headroom x 100 nits for HDR10 (headroom x 80 nits for scRGB), not the physical one, which no
+   // public API reports (e.g. Pro Display XDR: 1600 nits peak, SDR white from 4 to 500 nits depending on the brightness).
+   // Windows note: SDL reports the SDR content brightness slider (DISPLAYCONFIG_SDR_WHITE_LEVEL) in multiples of 80 nits, and the headroom
+   // from the display peak luminance (DXGI_OUTPUT_DESC1), physical values which apply to HDR10 and scRGB alike
+   if (GetBackBufferColorSpace() == BackBufferColorSpace::HDR10_PQ)
+      return sdrWhitePoint * (100.f / 80.f);
+#endif
+   return sdrWhitePoint;
+}
+
+void Window::PollHDRProperties()
+{
+#ifdef VPX_MACOS_EDR
+   if (IsWCGBackBuffer())
+      UpdateHDRProperties();
+#endif
+}
+
+void Window::SetBackBuffer(RenderTarget* rt, const BackBufferColorSpace colorSpace)
 {
    assert(rt == nullptr || (rt->GetWidth() == m_pixelWidth && rt->GetHeight() == m_pixelHeight));
    m_backBuffer = rt;
-   m_wcgBackbuffer = wcgBackbuffer;
+   m_backBufferColorSpace = colorSpace;
 }
 
 #if defined(_WIN32)
@@ -543,7 +687,7 @@ RenderOutput::RenderOutput(VPXWindowId windowId)
 
 RenderOutput::OutputMode RenderOutput::GetMode() const { return m_mode; }
 
-void RenderOutput::SetMode(const Settings& settings, OutputMode mode)
+void RenderOutput::SetMode(const Settings& settings, OutputMode mode, bool allowOversizedWindow, bool forceWindowed)
 {
 #if defined(ENABLE_BGFX) && !defined(__EMSCRIPTEN__)
    constexpr bool isSingleView = g_isMobile;
@@ -552,6 +696,10 @@ void RenderOutput::SetMode(const Settings& settings, OutputMode mode)
 #endif
    std::unique_ptr<Window> prevWindow;
    m_mode = (mode == OM_WINDOW && isSingleView) ? OM_EMBEDDED : mode;
+   // The frontend renders on the playfield window: embedded ancillary panes would
+   // overlay the wheel — only actual ancillary windows are kept for its media
+   if (m_mode == OM_EMBEDDED && g_pplayer != nullptr && g_pplayer->m_playMode == Player::PlayMode::Frontend)
+      m_mode = OM_DISABLED;
    switch (m_mode)
    {
    case OM_DISABLED:
@@ -586,8 +734,28 @@ void RenderOutput::SetMode(const Settings& settings, OutputMode mode)
                : m_windowId == VPXWindowId::VPXWINDOW_ScoreView                             ? "Visual Pinball Score View"s
                : m_windowId == VPXWindowId::VPXWINDOW_Topper                                ? "Visual Pinball Topper"s
                                                                                             : "Visual Pinball"s,
-            settings, m_windowId);
+            settings, m_windowId, allowOversizedWindow, 0, 0, forceWindowed);
       }
+      break;
+
+   case OM_CAPTURE:
+      m_embeddedWindow = nullptr;
+      prevWindow = std::move(m_window);
+      m_window = nullptr;
+      m_captureWidth = settings.GetWindow_Width(m_windowId);
+      m_captureHeight = settings.GetWindow_Height(m_windowId);
+      if ((m_captureWidth <= 0 || m_captureWidth >= 16384 || m_captureHeight <= 0 || m_captureHeight >= 16384) && g_pplayer != nullptr && g_pplayer->m_playfieldWnd != nullptr)
+      {
+         // Mobile single-view sessions do not have meaningful ancillary output defaults: derive them like embedded outputs
+         const int pfWidth = max(1, g_pplayer->m_playfieldWnd->GetPixelWidth());
+         const int pfHeight = max(1, g_pplayer->m_playfieldWnd->GetPixelHeight());
+         if (m_captureWidth <= 0 || m_captureWidth >= 16384)
+            m_captureWidth = max(1, pfWidth / 4);
+         if (m_captureHeight <= 0 || m_captureHeight >= 16384)
+            m_captureHeight = max(1, min(pfWidth * 4 / 9, pfHeight));
+      }
+      m_captureWidth = clamp(m_captureWidth, 1, 8192);
+      m_captureHeight = clamp(m_captureHeight, 1, 8192);
       break;
    }
    if (prevWindow && g_pplayer)
@@ -610,6 +778,8 @@ int RenderOutput::GetWidth() const
 {
    if (m_mode == OM_EMBEDDED)
       return m_embeddedWindow->GetWidth();
+   else if (m_mode == OM_CAPTURE)
+      return m_captureWidth;
    else if (m_mode == OM_WINDOW)
       return m_window->GetPixelWidth();
    else
@@ -620,6 +790,8 @@ void RenderOutput::SetWidth(int v) const
 {
    if (m_mode == OM_EMBEDDED)
       m_embeddedWindow->SetWidth(v);
+   else if (m_mode == OM_CAPTURE)
+      m_captureWidth = v;
    else
       assert(false);
 }
@@ -628,6 +800,8 @@ int RenderOutput::GetHeight() const
 {
    if (m_mode == OM_EMBEDDED)
       return m_embeddedWindow->GetHeight();
+   else if (m_mode == OM_CAPTURE)
+      return m_captureHeight;
    else if (m_mode == OM_WINDOW)
       return m_window->GetPixelHeight();
    else
@@ -638,6 +812,8 @@ void RenderOutput::SetHeight(int v) const
 {
    if (m_mode == OM_EMBEDDED)
       m_embeddedWindow->SetHeight(v);
+   else if (m_mode == OM_CAPTURE)
+      m_captureHeight = v;
    else
       assert(false);
 }

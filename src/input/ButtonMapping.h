@@ -129,13 +129,14 @@ public:
 
    uint16_t GetDeviceId() const { return m_deviceId; }
    uint16_t GetAxisOrButtonId() const { return m_axisOrButtonId; }
+   ButtonMappingHandler* GetMappingHandler() const { return m_mappingHandler; }
    void SetAxisThreshold(float threshold) { m_axisThreshold = threshold; }
    float GetAxisThreshold() const { return m_axisThreshold; }
    void SetAxisReversed(bool reversed) { m_isAxisReversed = reversed; }
    bool IsAxisReversed() const { return m_isAxisReversed; } // if true, the button is pressed when axis value is below threshold
 
    // Temporary fields used during capture of analog axis as button mapping
-   uint32_t m_buttonCaptureStartMs = 0;
+   uint64_t m_buttonCaptureStartMs = 0;
    int m_buttonCapturePos = 0;
 
 private:

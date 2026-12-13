@@ -29,6 +29,8 @@ Primitive::~Primitive()
 Primitive *Primitive::CopyForPlay() const
 {
    STANDARD_EDITABLE_COPY_FOR_PLAY_IMPL(Primitive)
+   // TODO Every play session holds this second CPU RAM copy of the mesh (vertices, indices, animation frames) next to the startup one,
+   // kept for saving from tweak mode. Play never edits a mesh: share it (copy on write for the editor), matters for large/animated meshes on mobile
    dst->m_mesh = m_mesh;
    return dst;
 }
@@ -45,6 +47,7 @@ HRESULT Primitive::Init(const float x, const float y, const bool fromMouseClick,
 #define LinkProp(field, prop) field = fromMouseClick ? g_settingsService.GetAppSettings().GetDefaultPropsPrimitive_##prop() : Settings::GetDefaultPropsPrimitive_##prop##_Default()
 void Primitive::SetDefaults(const bool fromMouseClick)
 {
+   LinkProp(m_d.m_Sides, Sides);
    LinkProp(m_d.m_SideColor, SideColor);
    LinkProp(m_d.m_visible, Visible);
    LinkProp(m_d.m_staticRendering, StaticRendering);
@@ -110,6 +113,7 @@ void Primitive::SetDefaultPhysics(const bool fromMouseClick)
 void Primitive::WriteRegDefaults()
 {
 #define LinkProp(field, prop) g_settingsService.GetAppSettings().SetDefaultPropsPrimitive_##prop(field, false)
+   LinkProp(m_d.m_Sides, Sides);
    LinkProp(m_d.m_SideColor, SideColor);
    LinkProp(m_d.m_visible, Visible);
    LinkProp(m_d.m_staticRendering, StaticRendering);
@@ -178,7 +182,7 @@ bool Primitive::PhysicUpdate(class PhysicsEngine *physics, const bool isUI)
 
 void Primitive::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
    m_useAsPlayfield = IsPlayfield();
@@ -310,6 +314,7 @@ void Primitive::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 
 void Primitive::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
+   ReleaseHitObjects(isUI);
    if (!isUI)
       m_vhoCollidable.clear();
 }
@@ -355,8 +360,8 @@ void Primitive::SetupHitObject(PhysicsEngine* physics, HitObject *obj, const boo
    obj->m_obj = (IFireEvents *)this;
    obj->m_fe = m_d.m_hitEvent;
 
-   physics->AddCollider(obj, isUI);
-   
+   AddHitObject(physics, obj, isUI);
+
    if (!isUI)
       m_vhoCollidable.push_back(obj); // remember hit components of primitive
 }
@@ -402,8 +407,8 @@ void Primitive::TransformVertices()
    m_normals.resize(m_mesh.NumVertices());
 
    Matrix3D fullMatrix = m_fullMatrix;
-   if (GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
-      fullMatrix = fullMatrix * m_ptable->GetDefaultPlayfieldToCabMatrix();
+   if (GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
+      fullMatrix = fullMatrix * m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform;
 
    for (size_t i = 0; i < m_mesh.NumVertices(); i++)
    {
@@ -527,6 +532,7 @@ void Primitive::CalculateBuiltinOriginal()
         return;
 
    // this recalculates the Original Vertices -> should be only called, when sides are altered.
+   m_mesh.m_validBounds = false; // The side count changes the mesh extent (used by culling and the probe area)
    const float outerRadius = -0.5f / (cosf((float)M_PI / (float)m_d.m_Sides));
    const float addAngle = (float)(2.0*M_PI) / (float)m_d.m_Sides;
    const float offsAngle = (float)M_PI / (float)m_d.m_Sides;
@@ -965,6 +971,18 @@ void Primitive::Render(const unsigned int renderMask)
    // set transform
    m_renderer->UpdateBasicShaderMatrix(m_fullMatrix);
 
+   // Skip parts entirely outside the view (like VR room parts behind the player). Animated meshes (frames may leave the static mesh
+   // bounds) and grouped parts (drawn from a merged buffer) are always drawn
+   if (!isUIPass && !m_groupdRendering && m_mesh.m_animationFrames.empty())
+   {
+      m_mesh.UpdateBounds(); // Cached: only computed after the mesh changed
+      if (!m_renderer->GetMVP().IsBoxVisible(m_mesh.m_minAABound, m_mesh.m_maxAABound))
+      {
+         m_renderer->UpdateBasicShaderMatrix();
+         return;
+      }
+   }
+
    if (isUIPass)
    {
       // FIXME use correct point for depth sorting
@@ -1025,7 +1043,10 @@ void Primitive::Render(const unsigned int renderMask)
    // Check if this primitive is used as a lightmap and should be convoluted with the light shadows
    const bool lightmap = m_lightmap != nullptr && m_lightmap->m_d.m_shadows == ShadowMode::RAYTRACED_BALL_SHADOWS;
    if (lightmap)
+   {
       m_renderer->m_renderDevice->m_basicShader->SetVector(ShaderUniform::lightCenter_doShadow, m_lightmap->m_d.m_vCenter.x, m_lightmap->m_d.m_vCenter.y, m_lightmap->GetCurrentHeight(), 1.0f);
+      m_renderer->m_renderDevice->m_basicShader->SetFloat(ShaderUniform::lightRadius, m_lightmap->GetLightRadius());
+   }
 
    if (m_d.m_addBlend)
    {
@@ -1332,6 +1353,12 @@ void Primitive::Load(IObjectReader& reader)
    reader.AsObject(
       [this](int tag, IObjectReader& reader)
       {
+         // All the errors reported below are about the mesh: it is dropped at the end of the load (see DropInvalidMesh), not used half read
+         const auto ShowError = [this](const string& message)
+         {
+            m_meshLoadFailed = true;
+            ::ShowError(message);
+         };
          switch (tag)
          {
          case FID(PIID): reader.AsInt(); break; // Deprecated (unique part id, now the name is guaranteed to be unique)
@@ -1550,6 +1577,8 @@ void Primitive::Load(IObjectReader& reader)
          return true;
       });
 
+   DropInvalidMesh();
+
    if (reader.GetVersion() < 1011) // so that old tables do the reorderForsyth on each load, new tables only on mesh import, so a simple resave of a old table will also skip this step
    {
       unsigned int *const tmp = reorderForsyth(m_mesh.m_indices, (int)m_mesh.NumVertices());
@@ -1563,6 +1592,29 @@ void Primitive::Load(IObjectReader& reader)
    CalculateBuiltinOriginal();
 }
 
+// A mesh which is refused or partly read leaves vertices and indices that do not match, which crashes the physics and the renderer as soon
+// as they use them. Without its mesh, the part is skipped by both.
+void Primitive::DropInvalidMesh()
+{
+   if (!m_d.m_use3DMesh)
+   {
+      m_meshLoadFailed = false;
+      return;
+   }
+   const size_t numVertices = m_mesh.NumVertices();
+   if (!m_meshLoadFailed && std::ranges::any_of(m_mesh.m_indices, [numVertices](const unsigned int index) { return index >= numVertices; }))
+   {
+      PLOGE << "Primitive '" << GetName() << "': mesh indices beyond its " << numVertices << " vertices";
+      m_meshLoadFailed = true;
+   }
+   if (m_meshLoadFailed)
+   {
+      PLOGE << "Primitive '" << GetName() << "': its mesh could not be loaded, the part is not drawn and has no collision";
+      m_mesh.Clear();
+      m_meshLoadFailed = false;
+   }
+}
+
 bool Primitive::LoadMesh(
    const std::filesystem::path &filename, const MeshUnits units, const bool importAbsolutePosition, const bool centerMesh, const bool importMaterial, const bool importAnimation, const bool doForsyth)
 {
@@ -1574,6 +1626,7 @@ bool Primitive::LoadMesh(
    if (importMaterial)
    {
       Material *const mat = new Material();
+      mat->SetNewPhysicsDefaults(); // A .mtl file has no physics
       if (ObjLoader::LoadMaterial(std::filesystem::path(filename).replace_extension(".mtl"), mat))
       {
          GetPTable()->AddMaterial(mat);

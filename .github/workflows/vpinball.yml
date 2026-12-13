@@ -23,7 +23,7 @@ defaults:
 jobs:
   context:
     name: Context
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       is_pr: ${{ steps.context.outputs.is_pr }}
       checkout_ref: ${{ steps.context.outputs.checkout_ref }}
@@ -43,7 +43,7 @@ jobs:
 
   version:
     name: Version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [ context ]
     outputs:
       revision: ${{ steps.version.outputs.revision }}
@@ -78,7 +78,7 @@ jobs:
 
   matrix:
     name: Matrix
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [ context ]
     outputs:
       desktop: ${{ steps.matrix.outputs.desktop }}
@@ -90,36 +90,36 @@ jobs:
         run: |
           if [[ "${{ needs.context.outputs.is_pr }}" != "true" ]]; then
             DESKTOP='{"include":[
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release"},
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x86","config":"Release"},
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows-mingw","arch":"x64","config":"Release"},
-              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release"},
-              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"x64","config":"Release"},
-              {"os":"ubuntu-24.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release"},
-              {"os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x64","config":"Release"},
-              {"os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x86","config":"Release"}
+              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
+              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
+              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","standalone":true,"artifact_prefix":"VPinballX"},
+              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release","artifact_prefix":"VPinballX"},
+              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"x64","config":"Release","artifact_prefix":"VPinballX"},
+              {"os":"ubuntu-26.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release","artifact_prefix":"VPinballX"},
+              {"os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_GL"},
+              {"os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_GL"}
             ]}'
             SBC='{"include":[
-              {"os":"ubuntu-24.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release"},
-              {"os":"ubuntu-24.04-arm","type":"BGFX","board":"rk3588","platform":"linux","arch":"aarch64","config":"Release"}
+              {"os":"ubuntu-26.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"},
+              {"os":"ubuntu-26.04-arm","type":"BGFX","board":"rk3588","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"}
             ]}'
             DX='{"include":[
-              {"platform":"windows","arch":"x64","config":"Release"},
-              {"platform":"windows","arch":"x86","config":"Release"}
+              {"platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"},
+              {"platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"}
             ]}'
             ANDROID_FLAVORS='["quest","mobile"]'
           else
             DESKTOP='{"include":[
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release"},
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows-mingw","arch":"x64","config":"Release"},
-              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release"},
-              {"os":"ubuntu-24.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release"}
+              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
+              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","standalone":true,"artifact_prefix":"VPinballX"},
+              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release","artifact_prefix":"VPinballX"},
+              {"os":"ubuntu-26.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release","artifact_prefix":"VPinballX"}
             ]}'
             SBC='{"include":[
-              {"os":"ubuntu-24.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release"}
+              {"os":"ubuntu-26.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"}
             ]}'
             DX='{"include":[
-              {"platform":"windows","arch":"x64","config":"Release"}
+              {"platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"}
             ]}'
             ANDROID_FLAVORS='["mobile"]'
           fi
@@ -129,9 +129,11 @@ jobs:
           echo "android_flavors=${ANDROID_FLAVORS}" >> $GITHUB_OUTPUT
 
   build-desktop:
-    name: Build VPinballX_${{ matrix.type }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
+    name: Build ${{ matrix.artifact_prefix }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
     runs-on: ${{ matrix.os }}
     needs: [ context, version, matrix ]
+    env:
+      PACKAGE_PREFIX: ${{ matrix.artifact_prefix }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.desktop) }}
@@ -157,6 +159,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.context.outputs.checkout_ref }}
+      - name: Validate artifact prefix
+        run: |
+          : "${PACKAGE_PREFIX:?missing artifact_prefix matrix value}"
       - name: Calculate external cache hash
         run: |
           echo "EXT_HASH=$(cat platforms/config.sh platforms/${{ matrix.platform }}-${{ matrix.arch }}/external.sh | sha256sum | cut -c1-12)" >> $GITHUB_ENV
@@ -191,15 +196,14 @@ jobs:
         with:
           path: external
           key: ${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}-external-${{ env.EXT_HASH }}
-      - if: ((matrix.platform == 'windows' || matrix.platform == 'windows-mingw') && matrix.type == 'BGFX')
+      - if: ((matrix.platform == 'windows' || matrix.platform == 'windows-mingw') && matrix.type == 'BGFX' && !matrix.standalone)
         name: Package third-party artifacts
         run: |
           cd third-party && 7z a -r ../VPinballX-${{ needs.version.outputs.tag }}-dev-third-party-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.zip .
-      - if: ((matrix.platform == 'windows' || matrix.platform == 'windows-mingw') && matrix.type == 'BGFX')
+      - if: ((matrix.platform == 'windows' || matrix.platform == 'windows-mingw') && matrix.type == 'BGFX' && !matrix.standalone)
         name: Save third-party artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX-${{ needs.version.outputs.tag }}-dev-third-party-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
           path: VPinballX-${{ needs.version.outputs.tag }}-dev-third-party-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.zip
           archive: false
       - name: Set version
@@ -209,6 +213,9 @@ jobs:
       - name: Build
         run: |
           CMAKE_ARGS="-DRENDERER=${{ matrix.type }} -DPLATFORM=${{ matrix.platform }} -DARCH=${{ matrix.arch }}"
+          if [[ "${{ matrix.standalone }}" == "true" ]]; then
+            CMAKE_ARGS="${CMAKE_ARGS} -DBUILD_STANDALONE=ON"
+          fi
           if [[ "${{ matrix.platform }}" == "windows-mingw" ]]; then
             CURRENT_DIR="$(pwd)"
             MSYSTEM=UCRT64 /c/msys64/usr/bin/bash.exe -l -c "
@@ -268,14 +275,14 @@ jobs:
             done
           fi
           create-dmg \
-            --volname "VPinballX_${{ matrix.type }}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}" \
+            --volname "${PACKAGE_PREFIX}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}" \
             --volicon ../../apps/macos/VPinballX.icns \
             --window-pos 200 120 \
             --window-size 520 320 \
             --icon-size 64 \
             --icon "VPinballX_${{ matrix.type }}.app" 130 120 \
             --app-drop-link 390 120 \
-            VPinballX_${{ matrix.type }}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.dmg \
+            ${PACKAGE_PREFIX}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.dmg \
             VPinballX_${{ matrix.type }}.app
       - name: Stage artifacts
         run: |
@@ -298,7 +305,7 @@ jobs:
             cp -r build/${{ matrix.config }}/plugins stage
             cp -r build/${{ matrix.config }}/scripts stage
             cp -r build/${{ matrix.config }}/docs stage
-            cd stage && 7z a -r ../tmp/VPinballX_${{ matrix.type }}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.zip .
+            cd stage && 7z a -r ../tmp/${PACKAGE_PREFIX}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.zip .
           elif [[ "${{ matrix.platform }}" == "macos" ]]; then
             cp build/${{ matrix.config }}/*.dmg tmp
           elif [[ "${{ matrix.platform }}" == "linux" ]]; then
@@ -309,19 +316,20 @@ jobs:
             cp -r build/${{ matrix.config }}/plugins stage
             cp -r build/${{ matrix.config }}/scripts stage
             cp -r build/${{ matrix.config }}/docs stage
-            tar czf tmp/VPinballX_${{ matrix.type }}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.tar.gz -C stage .
+            tar czf tmp/${PACKAGE_PREFIX}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.tar.gz -C stage .
           fi
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX_${{ matrix.type }}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
           path: tmp/*
           archive: false
 
   build-dx:
-    name: Build VPinballX-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
+    name: Build ${{ matrix.artifact_prefix }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
     runs-on: windows-2025-vs2026
     needs: [ context, version, matrix ]
+    env:
+      PACKAGE_PREFIX: ${{ matrix.artifact_prefix }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.dx) }}
@@ -338,6 +346,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.context.outputs.checkout_ref }}
+      - name: Validate artifact prefix
+        run: |
+          : "${PACKAGE_PREFIX:?missing artifact_prefix matrix value}"
       - name: Calculate external cache hash
         run: |
           echo "EXT_HASH=$(cat platforms/config.sh platforms/${{ matrix.platform }}-${{ matrix.arch }}/external.sh | sha256sum | cut -c1-12)" >> $GITHUB_ENV
@@ -398,18 +409,19 @@ jobs:
           cp -r build/${{ matrix.config }}/assets stage
           cp -r build/${{ matrix.config }}/scripts stage
           cp -r build/${{ matrix.config }}/docs stage
-          cd stage && 7z a -r ../tmp/VPinballX-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.zip .
+          cd stage && 7z a -r ../tmp/${PACKAGE_PREFIX}-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.zip .
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX-${{ needs.version.outputs.tag }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
           path: tmp/*
           archive: false
 
   build-sbc:
-    name: Build VPinballX_${{ matrix.type }}-${{ matrix.board }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
+    name: Build ${{ matrix.artifact_prefix }}-${{ matrix.board }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
     runs-on: ${{ matrix.os }}
     needs: [ context, version, matrix ]
+    env:
+      PACKAGE_PREFIX: ${{ matrix.artifact_prefix }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.sbc) }}
@@ -420,6 +432,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.context.outputs.checkout_ref }}
+      - name: Validate artifact prefix
+        run: |
+          : "${PACKAGE_PREFIX:?missing artifact_prefix matrix value}"
       - name: Calculate external cache hash
         run: |
           echo "EXT_HASH=$(cat platforms/config.sh platforms/${{ matrix.platform }}-${{ matrix.arch }}/external.sh | sha256sum | cut -c1-12)" >> $GITHUB_ENV
@@ -470,17 +485,16 @@ jobs:
           cp -r build/${{ matrix.config }}/plugins stage
           cp -r build/${{ matrix.config }}/scripts stage
           cp -r build/${{ matrix.config }}/docs stage
-          tar czf tmp/VPinballX_${{ matrix.type }}-${{ needs.version.outputs.tag }}-${{ matrix.board }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.tar.gz -C stage .
+          tar czf tmp/${PACKAGE_PREFIX}-${{ needs.version.outputs.tag }}-${{ matrix.board }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}.tar.gz -C stage .
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX_${{ matrix.type }}-${{ needs.version.outputs.tag }}-${{ matrix.board }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
           path: tmp/*
           archive: false
 
   build-ios:
-    name: Build VPinballX_BGFX-ios-${{ matrix.config }}
-    runs-on: macos-26
+    name: Build VPinballX-ios-${{ matrix.config }}
+    runs-on: xcode-27
     needs: [ context, version ]
     strategy:
       fail-fast: false
@@ -533,7 +547,7 @@ jobs:
           cmake --build build/ios-arm64 -- -j$(sysctl -n hw.ncpu)
       - name: Build app
         run: |
-          sudo xcode-select -switch /Applications/Xcode_26.6.app
+          sudo xcode-select -switch /Applications/Xcode_27.2.app
           MARKETING_VERSION="${{ needs.version.outputs.version_ios }}"
           CURRENT_PROJECT_VERSION="${{ needs.version.outputs.version_full }}"
           cd apps/ios
@@ -543,17 +557,16 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir tmp
-          cp apps/ios/fastlane/VPinballX.ipa tmp/VPinballX_BGFX-${{ needs.version.outputs.tag }}-ios-${{ matrix.config }}.ipa
+          cp apps/ios/fastlane/VPinballX.ipa tmp/VPinballX-${{ needs.version.outputs.tag }}-ios-${{ matrix.config }}.ipa
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX_BGFX-${{ needs.version.outputs.tag }}-ios-${{ matrix.config }}
           path: tmp/*
           archive: false
 
   build-android:
-    name: Build VPinballX_BGFX-android-${{ matrix.flavor }}-${{ matrix.config }}
-    runs-on: ubuntu-24.04
+    name: Build VPinballX-android-${{ matrix.flavor }}-${{ matrix.config }}
+    runs-on: ubuntu-26.04
     needs: [ context, version, matrix ]
     strategy:
       fail-fast: false
@@ -566,6 +579,7 @@ jobs:
       ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk/29.0.14206865
     steps:
       - run: |
+          sudo apt-get update
           sudo apt install bison libx11-dev libgl1-mesa-dev libglu1-mesa-dev
       - uses: actions/setup-java@v5
         with:
@@ -662,28 +676,26 @@ jobs:
           CONFIG_LC=$(echo "${{ matrix.config }}" | tr '[:upper:]' '[:lower:]')
           FLAVOR_LC=$(echo "${{ matrix.flavor }}" | tr '[:upper:]' '[:lower:]')
           mkdir tmp-apk
-          cp apps/android/app/build/outputs/apk/${FLAVOR_LC}/${CONFIG_LC}/*.apk tmp-apk/VPinballX_BGFX-${{ needs.version.outputs.tag }}-android-${{ matrix.flavor }}-${{ matrix.config }}.apk
+          cp apps/android/app/build/outputs/apk/${FLAVOR_LC}/${CONFIG_LC}/*.apk tmp-apk/VPinballX-${{ needs.version.outputs.tag }}-android-${{ matrix.flavor }}-${{ matrix.config }}.apk
           if [[ "${{ github.repository }}" == "vpinball/vpinball" ]]; then
              mkdir tmp-aab
-             cp apps/android/app/build/outputs/bundle/${FLAVOR_LC}${{ matrix.config }}/*.aab tmp-aab/VPinballX_BGFX-${{ needs.version.outputs.tag }}-android-${{ matrix.flavor }}-${{ matrix.config }}.aab
+             cp apps/android/app/build/outputs/bundle/${FLAVOR_LC}${{ matrix.config }}/*.aab tmp-aab/VPinballX-${{ needs.version.outputs.tag }}-android-${{ matrix.flavor }}-${{ matrix.config }}.aab
           fi
       - name: Upload apk
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX_BGFX-${{ needs.version.outputs.tag }}-android-${{ matrix.flavor }}-${{ matrix.config }}-apk
           path: tmp-apk/*
           archive: false
       - if: github.repository == 'vpinball/vpinball'
         name: Upload aab
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX_BGFX-${{ needs.version.outputs.tag }}-android-${{ matrix.flavor }}-${{ matrix.config }}-aab
           path: tmp-aab/*
           archive: false
 
   build-wasm:
-    name: Build VPinballX_BGFX-wasm-${{ matrix.config }}
-    runs-on: ubuntu-24.04
+    name: Build VPinballX-wasm-${{ matrix.config }}
+    runs-on: ubuntu-26.04
     needs: [ context, version ]
     strategy:
       fail-fast: false
@@ -691,7 +703,8 @@ jobs:
         config: [ Release ]
     steps:
       - run: |
-          sudo apt install bison libx11-dev libgl1-mesa-dev libglu1-mesa-dev
+          sudo apt-get update
+          sudo apt install bison pkg-config libx11-dev libgl1-mesa-dev libglu1-mesa-dev
           git clone --depth 1 https://github.com/emscripten-core/emsdk.git ${{ runner.temp }}/emsdk
           ${{ runner.temp }}/emsdk/emsdk install 6.0.13
           ${{ runner.temp }}/emsdk/emsdk activate 6.0.13
@@ -745,11 +758,10 @@ jobs:
           cp build/wasm-wasm64/vpinball.{html,js,wasm,data} build/wasm-wasm64/{favicon,vpinball-logo}.png build/wasm-wasm64/{sw,monaco-editor}.js build/wasm-wasm64/{blankTable,strippedTable,exampleTable,lightSeqTable}.zip stage
           cp -r build/wasm-wasm64/monaco stage
           cd stage
-          zip -r ../tmp/VPinballX_BGFX-${{ needs.version.outputs.tag }}-wasm-${{ matrix.config }}.zip .
+          zip -r ../tmp/VPinballX-${{ needs.version.outputs.tag }}-wasm-${{ matrix.config }}.zip .
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: VPinballX_BGFX-${{ needs.version.outputs.tag }}-wasm-${{ matrix.config }}
           path: tmp/*
           archive: false
       - if: github.event_name == 'push' && vars.DEPLOY_WASM_PAGES == 'true' && github.ref_name == github.event.repository.default_branch
@@ -760,9 +772,9 @@ jobs:
           path: stage
 
   deploy-wasm:
-    name: Deploy VPinballX_BGFX-wasm to GitHub Pages
+    name: Deploy VPinballX-wasm to GitHub Pages
     if: github.event_name == 'push' && vars.DEPLOY_WASM_PAGES == 'true' && github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [ build-wasm ]
     permissions:
       pages: write

@@ -104,13 +104,13 @@ DMDColoredPixels = myDMDdata
 - `PlaySound(string, int loopcount, float volume, float pan, float randompitch, int pitch, bool useexisting, bool restart, float front_rear_fade)`
  
   also allows to increase/decrease the frequency of an already playing samples, and in general to apply all the settings to an already playing sample, and to choose if to restart this playing sample from the beginning or not
-  - loopcount chooses the amount of loops
+  - loopcount chooses the amount of loops (negative values loop indefinitely)
   - volume is in 0..1
   - pan ranges from -1.0 (left) over 0.0 (both) to 1.0 (right)
   - randompitch ranges from 0.0 (no randomization) to 1.0 (vary between half speed to double speed)
   - pitch can be positive or negative and directly adds onto the standard sample frequency
-  - useexisting is 0 or 1 (if no existing/playing copy of the sound is found, then a new one is created)
-  - restart is 0 or 1 (only useful if useexisting is 1)
+  - useexisting is 0 or 1 (when 0, a new voice is started and non-infinite sounds may overlap themselves; when 1, the first existing voice is reused)
+  - restart is 0 or 1 (when a voice is reused, 1 restarts it from the beginning and 0 only applies the new settings; voices are reused when useexisting is 1, and infinite loops never overlap)
   - front_rear_fade is similar to pan but fades between the front and rear speakers
   - so f.e. PlaySound "FlipperUp",0,0.5,-1.0,1.0,1,1,0.0 would play the sound not looped (0), at half the volume (0.5), only on left speaker (-1.0), with varying pitch (1.0), it would reuse the same channel if it is already playing (1), restarts the sample (1), and plays it on the front speakers only (0.0)
 - `StopSound(string)`
@@ -407,6 +407,7 @@ DMDColoredPixels = myDMDdata
 | Damping | float |  0..1
 | *Visible | bool | 
 | ShowBracket | bool | 
+| TwoWay | bool |  the gate opens to both sides. 10.9 physics profile: also opens/closes the closed side of a one-way gate at runtime
 | CurrentAngle | float |  only readable, it returns the current open angle
 | GravityFactor | float |  usually between 1..3
 
@@ -759,7 +760,7 @@ The following methods only applies to mesh primitives with an animation sequence
 | DefaultBulbIntensityScale | float | scale/dampen the contribution of the bulbs lights on the ball. This is a default setting for all balls created on the the table. If you need ball specific intensity scaling you can change the intensity by using the BulbIntensityScale value on the ball
 | *BallTrail | | enable ball trail/motion blur on table. depending on the global video setting 'Ball Trail/Motion Blur' this is on or off. Or it is defined specific for this table.
 | *TrailStrength | int | defines the strength of the ball trail (0-100)
-| *DetailLevel | int | defines the ramp accuracy for this table and overrides the global setting from the video options (range 0-10).
+| *DetailLevel | int | defines the ramp accuracy for this table and overrides the global 'Detail Level' graphics setting (range 0-10).
 | | | |
 | *Accelerometer | bool |  
 | *AccelNormalMount | bool | 
@@ -786,7 +787,7 @@ The following methods only applies to mesh primitives with an animation sequence
 | | | |
 | ColorGradeImage | string | the 256x16 LUT texture used for the color grading post process
 | | | |
-| Option | float | Get/Set a custom option (persisted through run, adjustable by the user in Tweak mode). Arguments are: option name, minimum value, maximum value, step between valid values, default value, unit (0=None, 1=Percent), an optional arry of literal strings
+| Option | float | Get/Set a custom option (persisted through run, adjustable by the user in Tweak mode). Arguments are: option name, minimum value, maximum value, step between valid values, default value, unit (0=None, 1=Percent, 2=Degrees), an optional arry of literal strings
 
 ### Callback
 
@@ -953,7 +954,7 @@ The following methods only applies to mesh primitives with an animation sequence
 -------------------------------------------------------------------------------
 ## Changelog
 
-### 10.8.1
+### 10.9.0
 - add `PreciseGameTime` (same as GameTime but using seconds and more precise for better emulation syncronization)
 - add `VPXActionKey` to the globals
 - add `SoundDone` event to Table

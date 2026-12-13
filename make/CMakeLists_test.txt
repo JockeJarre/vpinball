@@ -15,20 +15,26 @@ set(VPX_TEST_SOURCES
    plugins/b2s/common.cpp
    plugins/upscaledmd/xbrz/xbrz.cpp
    tests/audio/test-audioplayer.cpp
+   tests/core/test-appcommands.cpp
+   tests/core/test-capturespec.cpp
    tests/core/test-def.cpp
    tests/core/test-editablereg.cpp
    tests/core/test-filelocator.cpp
    tests/core/test-layeredinipropertystore.cpp
    tests/core/test-pinundo.cpp
+   tests/core/test-player.cpp
    tests/core/test-propertydef.cpp
    tests/core/test-propertyregistry.cpp
    tests/core/test-settings.cpp
+   tests/core/test-startupwizard.cpp
+   tests/core/test-tablecatalog.cpp
    tests/core/test-tabledb.cpp
    tests/input/test-buttonmapping.cpp
    tests/input/test-inputaction.cpp
    tests/input/test-plunger-kalman.cpp
    tests/input/test-scancodes.cpp
    tests/input/test-sensormapping.cpp
+   tests/misc/test-bc6h.cpp
    tests/misc/test-collection.cpp
    tests/misc/test-color.cpp
    tests/misc/test-envmap-precalc.cpp
@@ -66,12 +72,17 @@ set(VPX_TEST_SOURCES
    tests/physics/test-ball-spin.cpp
    tests/physics/test-cabinet.cpp
    tests/physics/test-collide.cpp
+   tests/physics/test-flipper-zero-stop.cpp
+   tests/physics/test-gate-physics.cpp
    tests/physics/test-hittimer.cpp
    tests/physics/test-motion-kalman.cpp
    tests/physics/test-physics-defects.cpp
    tests/physics/test-physics-engine.cpp
    tests/physics/test-physics-profile.cpp
+   tests/physics/test-physics-profile-migration.cpp
    tests/physics/test-quadtree.cpp
+   tests/physics/test-script-physics.cpp
+   tests/physics/test-spinner-physics.cpp
    tests/plugins/alphadmd/test-alphanumeric.cpp
    tests/plugins/b2s/test-b2s-datamodel.cpp
    tests/plugins/colorization/test-colorization.cpp
@@ -81,14 +92,27 @@ set(VPX_TEST_SOURCES
    tests/plugins/plugins/test-resuriresolver.cpp
    tests/plugins/upscaledmd/test-upscalers.cpp
    tests/render/test-base-render.cpp
+   tests/render/test-ball-lights-render.cpp
+   tests/render/test-envmap-render.cpp
    tests/render/test-mirror-render.cpp
    tests/render/test-multiview-render.cpp
    tests/render/test-normalmap-render.cpp
    tests/render/test-renderframe.cpp
+   tests/render/test-table-switch.cpp
+   tests/render/test-viewsetup.cpp
    tests/render/test-vr-spaces.cpp
    tests/render/test-window.cpp
+   tests/ui/test-arc.cpp
    tests/ui/test-arealayout.cpp
+   tests/ui/test-bevel.cpp
+   tests/ui/test-frontendmedia.cpp
+   tests/ui/test-frontendjukebox.cpp
+   tests/ui/test-frontendnavview.cpp
+   tests/ui/test-frontendtheme.cpp
+   tests/ui/test-imguihelpers.cpp
    tests/ui/test-referenceimage.cpp
+   tests/ui/test-scriptanalysis.cpp
+   tests/ui/test-wallcircle.cpp
    tests/vpx-test.cpp
    tests/vpx-test.h
 )
@@ -275,6 +299,36 @@ if(PLATFORM STREQUAL "windows")
          COMMAND "${CMAKE_COMMAND}" -E copy "${RUNTIME_LIBS_DIR}/$<IF:$<STREQUAL:${ARCH},x64>,SciLexerVP64.dll,SciLexerVP.dll>" "$<TARGET_FILE_DIR:vpx-test>"
          COMMAND "${CMAKE_COMMAND}" -E copy "${RUNTIME_LIBS_DIR}/$<IF:$<STREQUAL:${ARCH},x64>,SDL364.dll,SDL3.dll>" "$<TARGET_FILE_DIR:vpx-test>"
       )
+      # FFmpeg runtime libraries, lazily loaded by the core media decoding module
+      if (ARCH STREQUAL "x64")
+         file(GLOB VPX_TEST_FFMPEG_DLLS
+            "${RUNTIME_LIBS_DIR}/avcodec64-*.dll"
+            "${RUNTIME_LIBS_DIR}/avformat64-*.dll"
+            "${RUNTIME_LIBS_DIR}/avutil64-*.dll"
+            "${RUNTIME_LIBS_DIR}/swresample64-*.dll"
+            "${RUNTIME_LIBS_DIR}/swscale64-*.dll"
+         )
+      else()
+         file(GLOB VPX_TEST_FFMPEG_DLLS
+            "${RUNTIME_LIBS_DIR}/avcodec*.dll"
+            "${RUNTIME_LIBS_DIR}/avformat*.dll"
+            "${RUNTIME_LIBS_DIR}/avutil*.dll"
+            "${RUNTIME_LIBS_DIR}/swresample*.dll"
+            "${RUNTIME_LIBS_DIR}/swscale*.dll"
+         )
+         # x86: MinGW runtime of the DMDUtil/DOF plugins' libserialport and libftdi1, which find it in the application folder
+         set(VPX_TEST_MINGW_RUNTIME_DLLS libwinpthread-1.dll libgcc_s_dw2-1.dll)
+      endif()
+      add_custom_command(TARGET vpx-test POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${VPX_TEST_FFMPEG_DLLS} "$<TARGET_FILE_DIR:vpx-test>"
+      )
+      foreach(_dep IN LISTS VPX_TEST_MINGW_RUNTIME_DLLS)
+         if(EXISTS "${RUNTIME_LIBS_DIR}/${_dep}")
+            add_custom_command(TARGET vpx-test POST_BUILD
+               COMMAND "${CMAKE_COMMAND}" -E copy "${RUNTIME_LIBS_DIR}/${_dep}" "$<TARGET_FILE_DIR:vpx-test>"
+            )
+         endif()
+      endforeach()
       if(RENDERER STREQUAL "BGFX")
          add_custom_command(TARGET vpx-test POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy "${RUNTIME_LIBS_DIR}/$<IF:$<STREQUAL:${ARCH},x64>,openxr_loader64.dll,openxr_loader.dll>" "$<TARGET_FILE_DIR:vpx-test>"
@@ -340,7 +394,7 @@ elseif(PLATFORM STREQUAL "windows-mingw")
    )
 
    target_compile_options(vpx-test PUBLIC
-      -mssse3
+      -msse4.2
       $<$<CONFIG:Release>:-g1>
       $<$<CXX_COMPILER_ID:GNU>:
          -ffast-math
@@ -404,6 +458,24 @@ elseif(PLATFORM STREQUAL "windows-mingw")
          COMMAND "${CMAKE_COMMAND}" -E copy "${RUNTIME_LIBS_DIR}/libgcc_s_seh-1.dll" "$<TARGET_FILE_DIR:vpx-test>"
          COMMAND "${CMAKE_COMMAND}" -E copy "${RUNTIME_LIBS_DIR}/libstdc++-6.dll" "$<TARGET_FILE_DIR:vpx-test>"
       )
+      # FFmpeg runtime libraries used by the core media decoding module
+      file(GLOB VPX_TEST_FFMPEG_DLLS
+         "${RUNTIME_LIBS_DIR}/avcodec64-*.dll"
+         "${RUNTIME_LIBS_DIR}/avformat64-*.dll"
+         "${RUNTIME_LIBS_DIR}/avutil64-*.dll"
+         "${RUNTIME_LIBS_DIR}/swresample64-*.dll"
+         "${RUNTIME_LIBS_DIR}/swscale64-*.dll"
+      )
+      add_custom_command(TARGET vpx-test POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${VPX_TEST_FFMPEG_DLLS} "$<TARGET_FILE_DIR:vpx-test>"
+      )
+      foreach(_dep libiconv-2.dll libbz2-1.dll liblzma-5.dll libz-1.dll zlib1.dll)
+         if(EXISTS "${RUNTIME_LIBS_DIR}/${_dep}")
+            add_custom_command(TARGET vpx-test POST_BUILD
+               COMMAND "${CMAKE_COMMAND}" -E copy "${RUNTIME_LIBS_DIR}/${_dep}" "$<TARGET_FILE_DIR:vpx-test>"
+            )
+         endif()
+      endforeach()
    endif()
 
 # macOS build (BGFX / GL)
@@ -481,6 +553,11 @@ elseif(PLATFORM STREQUAL "macos")
       ogg
       spatialaudio
       mysofa
+      avcodec
+      avformat
+      avutil
+      swresample
+      swscale
       z
       "-framework AppKit"
    )
@@ -575,7 +652,7 @@ elseif(PLATFORM STREQUAL "linux")
          -ffast-math
          -ffp-contract=off>
       $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Wno-changes-meaning>
-      $<$<STREQUAL:${ARCH},x64>:-mssse3>
+      $<$<STREQUAL:${ARCH},x64>:-msse4.2>
    )
 
    target_link_directories(vpx-test PUBLIC
@@ -593,6 +670,11 @@ elseif(PLATFORM STREQUAL "linux")
       ogg
       spatialaudio
       mysofa
+      avcodec
+      avformat
+      avutil
+      swresample
+      swscale
       z
       m
    )
@@ -623,6 +705,17 @@ elseif(PLATFORM STREQUAL "linux")
          COMMAND cp -a "${RUNTIME_LIBS_DIR}/libfreeimage.so.*" "$<TARGET_FILE_DIR:vpx-test>"
          COMMAND cp -a "${RUNTIME_LIBS_DIR}/libwinevbs.so" "$<TARGET_FILE_DIR:vpx-test>"
          COMMAND cp -a "${RUNTIME_LIBS_DIR}/libwinevbs.so.*" "$<TARGET_FILE_DIR:vpx-test>"
+         # FFmpeg runtime libraries used by the core media decoding module
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libavcodec.so" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libavcodec.so.*" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libavformat.so" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libavformat.so.*" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libavutil.so" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libavutil.so.*" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libswresample.so" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libswresample.so.*" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libswscale.so" "$<TARGET_FILE_DIR:vpx-test>"
+         COMMAND cp -a "${RUNTIME_LIBS_DIR}/libswscale.so.*" "$<TARGET_FILE_DIR:vpx-test>"
       )
       if(RENDERER STREQUAL "BGFX")
          add_custom_command(TARGET vpx-test POST_BUILD

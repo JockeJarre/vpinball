@@ -4,6 +4,7 @@
 #include "AppCommands.h"
 
 #include "extern.h"
+#include "core/CaptureSpec.h"
 #include "core/TournamentFile.h"
 #include "core/VPApp.h"
 #include "parts/Material.h"
@@ -24,6 +25,7 @@
 
 #include <iostream>
 #include <fstream>
+#include <nlohmann/json.hpp>
 
 
 // A Visual Pinball table is an OLE compound file (CFB) or a VPZ pack (a folder holding a
@@ -93,22 +95,32 @@ CComObject<PinTable>* TableBasedCommand::LoadTable()
 // released by this function.
 static void RunPlayerSessions(PinTable* table, Player::PlayMode playMode, const std::function<void(Player*)>& onSessionStart = nullptr)
 {
-   while (table != nullptr)
+   Player::SessionSwitch sessionSwitch;
+   sessionSwitch.table = table;
+   sessionSwitch.playMode = playMode;
+   while (sessionSwitch.table != nullptr)
    {
-      PinTable* nextTable = nullptr;
+      table = sessionSwitch.table;
+      const Player::PlayMode sessionMode = sessionSwitch.playMode;
+      const Player::VROverride sessionVR = sessionSwitch.vr;
+      const bool openEditor = sessionSwitch.openEditor;
+      vector<Player::StackedTable> suspended = std::move(sessionSwitch.suspended);
+      sessionSwitch = Player::SessionSwitch();
       {
          LoadProgress loadProgress;
-         auto player = std::make_unique<Player>(table, playMode, loadProgress);
+         auto player = std::make_unique<Player>(table, sessionMode, loadProgress, sessionVR);
+         player->AdoptSuspendedSessions(std::move(suspended));
          {
             ScopedUserMessageSink msgSink(player->m_liveUI);
+            if (openEditor)
+               player->m_liveUI->OpenEditorUI();
             if (onSessionStart)
                onSessionStart(player.get());
             player->GameLoop();
          }
-         nextTable = player->TakeTableSwitch(playMode);
+         player->TakeTableSwitch(sessionSwitch);
       }
       table->Release();
-      table = nextTable;
    }
 }
 
@@ -200,7 +212,13 @@ PlayTableCommand::PlayTableCommand(const std::filesystem::path& tableFilename)
 {
 }
 
-void PlayTableCommand::Execute() { RunPlayerSessions(LoadTable(), Player::PlayMode::Play); }
+void PlayTableCommand::Execute()
+{
+   PinTable* table = LoadTable();
+   PinTable* liveTable = table->CopyForPlay();
+   table->Release(); // The live copy keeps the startup table alive
+   RunPlayerSessions(liveTable, Player::PlayMode::Play, [this](Player* player) { player->m_disablePauseMenu = m_disablePauseMenu; });
+}
 
 
 AuditTableCommand::AuditTableCommand(const std::filesystem::path& tableFilename)
@@ -225,11 +243,6 @@ void PovEditCommand::Execute() { RunPlayerSessions(LoadTable(), Player::PlayMode
 
 
 #ifdef VPX_ENABLE_WIN32_EDITOR
-Win32EditCommand::Win32EditCommand()
-   : Win32EditCommand(""s)
-{
-}
-
 Win32EditCommand::Win32EditCommand(const std::filesystem::path& tableFilename)
    : TableBasedCommand(tableFilename)
 {
@@ -242,23 +255,16 @@ void Win32EditCommand::Execute()
    {
       WinApp winApp; // win32++ application object: must exist before any wxx window is created
       WinEditor vpxEditor(winApp.GetInstanceHandle());
-      vpxEditor.m_open_minimized = m_minimized;
-      vpxEditor.m_disable_pause_menu = m_disablePauseMenu;
       vpxEditor.Create(nullptr);
       Win32DialogSink msgSink(vpxEditor.GetHwnd());
       ScopedUserMessageSink scopedMsgSink(&msgSink);
       vpxEditor.LoadEditorSetupFromSettings();
-      if (!m_tableFilename.empty() && std::filesystem::exists(m_tableFilename))
+      // A file that fails to load (missing, corrupt, not a table) is reported by the editor, which then simply starts without a table
+      if (!m_tableFilename.empty())
       {
-         vpxEditor.LoadFileName(m_tableFilename, true);
+         vpxEditor.LoadFileName(m_tableFilename);
          if (!m_tableIniFileName.empty() && FileExists(m_tableIniFileName) && vpxEditor.GetActiveTable())
             vpxEditor.GetActiveTable()->SetSettingsFileName(m_tableIniFileName);
-      }
-      else if (g_settingsService.GetAppSettings().GetEditor_SelectTableOnStart())
-      {
-         vpxEditor.m_table_played_via_SelectTableOnStart = vpxEditor.LoadFile(false);
-         if (vpxEditor.m_table_played_via_SelectTableOnStart)
-            vpxEditor.DoPlay(0);
       }
       winApp.Run();
    }
@@ -270,11 +276,6 @@ void Win32EditCommand::Execute()
 }
 #endif
 
-
-LiveEditCommand::LiveEditCommand()
-   : LiveEditCommand(""s)
-{
-}
 
 LiveEditCommand::LiveEditCommand(const std::filesystem::path& tableFilename)
    : TableBasedCommand(tableFilename)
@@ -326,6 +327,105 @@ void LiveEditCommand::Execute()
 }
 
 
+void FrontendCommand::Execute()
+{
+   // The frontend's next session starts in the VR state the last ended session was actually in
+   Player::VROverride resumeVR = Player::VROverride::Auto;
+   Player::VROverride captureReturnVR = Player::VROverride::Auto;
+   string captureFeedback;
+   for (;;)
+   {
+      // Host a frontend session on a synthetic empty table, then follow the session switches it
+      // requests (playing or editing a table). When a session started from the frontend ends, loop
+      // back to a new frontend session; when the frontend session itself ends, leave the app.
+      CComObject<PinTable>* table;
+      CComObject<PinTable>::CreateInstance(&table);
+      table->AddRef();
+      table->m_title = "Visual Pinball"s;
+      table->GetSettings().SetIniPath(std::filesystem::path()); // No per-table settings file on the frontend table
+
+      Player::SessionSwitch sessionSwitch;
+      sessionSwitch.table = table;
+      sessionSwitch.playMode = Player::PlayMode::Frontend;
+      sessionSwitch.vr = resumeVR;
+      bool lastSessionWasFrontend = false;
+      while (sessionSwitch.table != nullptr)
+      {
+         PinTable* sessionTable = sessionSwitch.table;
+         const Player::PlayMode sessionMode = sessionSwitch.playMode;
+         const Player::VROverride sessionVR = sessionSwitch.vr;
+         const bool openEditor = sessionSwitch.openEditor;
+         const Player::CaptureRuntimeOptions captureOptions = sessionSwitch.captureOptions;
+         const std::shared_ptr<CaptureSpec> captureSpec = sessionSwitch.captureSpec;
+         vector<Player::StackedTable> suspended = std::move(sessionSwitch.suspended);
+         sessionSwitch = Player::SessionSwitch();
+         {
+            LoadProgress loadProgress;
+            auto player = std::make_unique<Player>(sessionTable, sessionMode, loadProgress, sessionVR, captureSpec ? &captureOptions : nullptr);
+            if (captureSpec)
+            {
+               player->m_captureSpec = std::make_unique<CaptureSpec>(*captureSpec);
+               player->m_nFrameToCapture = captureSpec->mode == CaptureSpec::Mode::Still ? 1 : captureSpec->video.maxFrames;
+               player->m_frameCaptureFPS = captureSpec->video.fps;
+            }
+            player->AdoptSuspendedSessions(std::move(suspended));
+            {
+               ScopedUserMessageSink msgSink(player->m_liveUI);
+               if (openEditor)
+                  player->m_liveUI->OpenEditorUI();
+               if (sessionMode == Player::PlayMode::Frontend && !captureFeedback.empty())
+               {
+                  player->m_liveUI->PushNotification(captureFeedback, 6000);
+                  player->m_liveUI->m_frontendUI.Rescan();
+                  captureFeedback.clear();
+               }
+               player->GameLoop();
+            }
+            player->TakeTableSwitch(sessionSwitch);
+            // The mode the player ended in, not the one it was created in (in-place switches): ending a play session goes back to the frontend
+            lastSessionWasFrontend = (player->m_playMode == Player::PlayMode::Frontend);
+            if (sessionMode == Player::PlayMode::Frontend)
+               captureReturnVR = player->IsVR() ? Player::VROverride::ForceOn : Player::VROverride::Auto;
+            if (sessionMode == Player::PlayMode::CaptureAttract)
+            {
+               // Closed without result nor failure: cancelled (Exit Game on the progress screen)
+               const bool cancelled = player->m_captureResults.empty() && !player->m_captureFailed;
+               if (player->m_captureResults.empty())
+                  player->m_captureFailed = true;
+               if (captureSpec != nullptr && captureSpec->batchState != nullptr)
+               {
+                  captureSpec->batchState->completed++;
+                  if (player->m_captureFailed)
+                     captureSpec->batchState->failed++;
+               }
+               if (cancelled)
+                  captureFeedback = "Table media capture cancelled"s;
+               else if (player->m_captureFailed)
+               {
+                  captureFeedback = "Table media capture failed"s;
+                  for (const Player::CaptureResult &result : player->m_captureResults)
+                     if (!result.error.empty())
+                     {
+                        captureFeedback = "Table media capture failed: "s + result.error;
+                        break;
+                     }
+               }
+               else
+                  captureFeedback = "Table media capture complete"s;
+            }
+            // A session that ends without a switch sends the host back to the frontend, which
+            // resumes in the VR state the ended session was actually in (XR frontend round trip)
+            if (sessionSwitch.table == nullptr)
+               resumeVR = sessionMode == Player::PlayMode::CaptureAttract ? captureReturnVR : player->IsVR() ? Player::VROverride::ForceOn : Player::VROverride::Auto;
+         }
+         sessionTable->Release();
+      }
+      if (lastSessionWasFrontend)
+         return;
+   }
+}
+
+
 CaptureAttractCommand::CaptureAttractCommand(const std::filesystem::path& tableFilename, int nFrames, int framesPerSecond, bool cutToLoop)
    : TableBasedCommand(tableFilename)
    , m_nFrames(nFrames)
@@ -334,18 +434,163 @@ CaptureAttractCommand::CaptureAttractCommand(const std::filesystem::path& tableF
 {
 }
 
+CaptureAttractCommand::CaptureAttractCommand(const std::filesystem::path& specFilename)
+   : TableBasedCommand(std::filesystem::path())
+   , m_specFilename(specFilename)
+{
+}
+
+static void EmitCaptureProtocolError(const string& message)
+{
+   nlohmann::ordered_json event;
+   event["event"] = "error";
+   event["message"] = message;
+   std::cout << "VPXCAPTURE " << event.dump() << std::endl;
+}
+
 void CaptureAttractCommand::Execute()
 {
-   PLOGI << "Video capture mode requested for " << m_nFrames << " frames at " << m_framesPerSecond << "FPS from table '" << m_tableFilename << "' " << (m_cutToLoop ? "with " : "without ")
-         << "loop truncation";
+   CaptureSpec spec;
+   const bool specDriven = !m_specFilename.empty();
+   if (specDriven)
+   {
+      try
+      {
+         spec = CaptureSpec::Load(m_specFilename);
+      }
+      catch (const std::exception& e)
+      {
+         EmitCaptureProtocolError(e.what());
+         PLOGE << "Invalid capture specification: " << e.what();
+         m_exitCode = 1;
+         return;
+      }
+      m_tableFilename = spec.table;
+   }
+   else
+   {
+      spec = CaptureSpec::CreateLegacy(m_tableFilename, m_nFrames, m_framesPerSecond, m_cutToLoop);
+   }
+
+   if (!std::filesystem::exists(m_tableFilename) || !IsTableFile(m_tableFilename))
+   {
+      const string message = "Capture table file '"s + PathToUTF8(m_tableFilename) + "' was not found or is not a Visual Pinball table"s;
+      if (spec.progressEvents)
+         EmitCaptureProtocolError(message);
+      PLOGE << message;
+      m_exitCode = 1;
+      return;
+   }
+
+   PLOGI << "Capture mode requested for " << spec.video.maxFrames << " frames at " << spec.video.fps << "FPS from table '" << m_tableFilename << "' "
+         << (spec.video.trimToLoop ? "with " : "without ") << "loop truncation";
+
    CComObject<PinTable>* table = LoadTable();
+   if (specDriven)
+   {
+      Settings& tableSettings = table->GetSettings();
+      bool enabledOutput[4] = { false, false, false, false };
+      for (const CaptureSpec::Display& display : spec.displays)
+      {
+         const int output = static_cast<int>(CaptureSpec::GetWindowId(display.id));
+         enabledOutput[output] = true;
+         if (display.width > 0 && display.height > 0)
+         {
+            tableSettings.SetWindow_Width(output, display.width, true);
+            tableSettings.SetWindow_Height(output, display.height, true);
+         }
+      }
+      for (int output = VPXWindowId::VPXWINDOW_Backglass; output <= VPXWindowId::VPXWINDOW_Topper; output++)
+         tableSettings.SetWindow_Mode(output, enabledOutput[output] ? VPX::RenderOutput::OM_CAPTURE : VPX::RenderOutput::OM_DISABLED, true);
+
+      tableSettings.SetPlayer_Stereo3D(STEREO_OFF, true);
+      tableSettings.SetPlayer_SyncMode(static_cast<int>(VideoSyncMode::VSM_NONE), true);
+      tableSettings.SetPlayer_MaxFramerate(0.f, true);
+      tableSettings.SetPlayer_MusicVolume(0, true);
+      tableSettings.SetPlayer_SoundVolume(0, true);
+      tableSettings.SetPlayer_HapticVolume(0, true);
+
+      ViewSetupID viewOverride = BG_INVALID;
+      if (spec.playfieldViewMode == "desktop"s)
+         viewOverride = BG_DESKTOP;
+      else if (spec.playfieldViewMode == "cabinet"s)
+         viewOverride = BG_FULLSCREEN;
+      else if (spec.playfieldViewMode == "fullSingleScreen"s || spec.playfieldViewMode == "fss"s)
+         viewOverride = BG_FSS;
+      else if (!spec.playfieldViewMode.empty() && spec.playfieldViewMode != "default"s)
+      {
+         PLOGW << "Unknown capture playfield view mode '" << spec.playfieldViewMode << "', using the table default";
+      }
+      table->SetViewSetupOverride(viewOverride);
+   }
+
    LoadProgress loadProgress;
-   auto player = std::make_unique<Player>(table, Player::PlayMode::CaptureAttract, loadProgress);
+   Player::CaptureRuntimeOptions captureOptions;
+   captureOptions.hideWindows = spec.hide;
+   if (specDriven)
+      for (const CaptureSpec::Display& display : spec.displays)
+         if (display.id == CaptureSpec::DisplayId::Playfield)
+         {
+            captureOptions.playfieldWidth = display.width;
+            captureOptions.playfieldHeight = display.height;
+            break;
+         }
+   auto player = std::make_unique<Player>(table, Player::PlayMode::CaptureAttract, loadProgress, specDriven ? Player::VROverride::ForceOff : Player::VROverride::Auto, &captureOptions);
    ScopedUserMessageSink msgSink(nullptr); // Batch capture: report user messages to the log only
-   player->m_nFrameToCapture = m_nFrames;
-   player->m_frameCaptureFPS = m_framesPerSecond;
-   player->m_cutCaptureToLoop = m_cutToLoop;
+   player->m_captureSpec = std::make_unique<CaptureSpec>(spec);
+   player->m_nFrameToCapture = spec.mode == CaptureSpec::Mode::Still ? 1 : spec.video.maxFrames;
+   player->m_frameCaptureFPS = spec.video.fps;
    player->GameLoop();
+   if (player->m_captureResults.empty())
+      player->m_captureFailed = true;
+
+   string captureError;
+   for (const Player::CaptureResult& result : player->m_captureResults)
+      if (!result.error.empty())
+      {
+         captureError = result.error;
+         break;
+      }
+   if (player->m_captureFailed && captureError.empty())
+      captureError = "Capture failed"s;
+
+   if (spec.progressEvents)
+   {
+      nlohmann::ordered_json event;
+      if (player->m_captureFailed)
+      {
+         event["event"] = "error";
+         event["message"] = captureError.empty() ? "Capture failed"s : captureError;
+      }
+      else
+      {
+         event["event"] = "done";
+         event["outputs"] = nlohmann::ordered_json::array();
+         for (const Player::CaptureResult& result : player->m_captureResults)
+         {
+            if (result.skipped)
+               continue;
+            nlohmann::ordered_json output;
+            output["display"] = CaptureSpec::GetDisplayId(result.display);
+            std::filesystem::path path = result.outputFile;
+            if (path.empty())
+               for (const CaptureSpec::Display& display : spec.displays)
+                  if (display.id == result.display)
+                  {
+                     path = display.sequencePrefix;
+                     break;
+                  }
+            output["path"] = PathToUTF8(path);
+            output["width"] = result.width;
+            output["height"] = result.height;
+            event["outputs"].push_back(output);
+         }
+      }
+      std::cout << "VPXCAPTURE " << event.dump() << std::endl;
+   }
+   if (player->m_captureFailed)
+      m_exitCode = 1;
+
    player = nullptr;
    table->Release();
 }
@@ -402,7 +647,7 @@ void ConvertTableCommand::Execute()
    const HRESULT hr = table->LoadGameFromFilename(m_tableFilename, feedback);
    if (FAILED(hr) && (hr != APPX_E_BLOCK_HASH_INVALID) && (hr != APPX_E_CORRUPT_CONTENT))
    {
-      ShowMessage(MsgSeverity::Error, "Failed to load table '"s + PathToUTF8(m_tableFilename) + "'", "Table Conversion Error"s);
+      ShowMessage(MsgSeverity::Error, "Failed to load table '"s + PathToUTF8(m_tableFilename) + '\'', "Table Conversion Error"s);
       table->Release();
       m_exitCode = 1;
       return;
@@ -412,13 +657,11 @@ void ConvertTableCommand::Execute()
 
    // The save format derives from the target path: a folder or a ".vpz" path saves a VPZ
    // pack (an existing folder selects folder pack mode), a ".vpx" path the VPX format
-   table->m_filename = m_targetFilename;
-   table->m_title = TitleFromFilename(m_targetFilename);
-   const HRESULT saveResult = table->Save(feedback);
+   const HRESULT saveResult = table->SaveAs(m_targetFilename, feedback);
    table->Release();
    if (FAILED(saveResult))
    {
-      ShowMessage(MsgSeverity::Error, "Failed to save table to '"s + PathToUTF8(m_targetFilename) + "'", "Table Conversion Error"s);
+      ShowMessage(MsgSeverity::Error, "Failed to save table to '"s + PathToUTF8(m_targetFilename) + '\'', "Table Conversion Error"s);
       m_exitCode = 1;
       return;
    }
@@ -440,12 +683,13 @@ enum option_names
    OPTION_UNREGSERVER,
    OPTION_REGSERVER,
 #endif
-#ifdef VPX_ENABLE_WIN32_EDITOR
    OPTION_MINIMIZED,
    OPTION_EXTMINIMIZED,
    OPTION_EDIT,
-#endif
    OPTION_LIVE_EDIT,
+#ifdef VPX_ENABLE_WIN32_EDITOR
+   OPTION_WIN_EDIT,
+#endif
    OPTION_PLAY,
    OPTION_POVEDIT,
    OPTION_POV,
@@ -469,9 +713,6 @@ enum option_names
    OPTION_CUSTOM9,
    OPTION_PREFPATH,
    OPTION_LESSCPUTHREADS,
-#ifndef ENABLE_BGFX
-   OPTION_GLES,
-#endif
    OPTION_INVALID,
 };
 struct CommandLineOption
@@ -489,13 +730,13 @@ static const CommandLineOption options[] = {
    { OPTION_UNREGSERVER, "UnregServer"s, "Unregister VP functions"s },
    { OPTION_REGSERVER, "RegServer"s, "Register VP functions"s },
 #endif
+   { OPTION_MINIMIZED, "Minimized"s, "[Deprecated] With Play: disable the debugger"s },
+   { OPTION_EXTMINIMIZED, "ExtMinimized"s, "[Deprecated, no effect: silently ignored]"s },
+   { OPTION_EDIT, "Edit"s, "[opt filename]  Start the table editor (the Win32 editor on Windows editor builds, the live editor elsewhere), optionally loading the given file"s },
+   { OPTION_LIVE_EDIT, "LiveEdit"s, "[opt filename]  Start in live editor mode. if a filename is provided, loads it as the table to edit"s },
 #ifdef VPX_ENABLE_WIN32_EDITOR
-   { OPTION_MINIMIZED, "Minimized"s, "Start the windows editor in the 'invisible' minimized window mode"s },
-   { OPTION_EXTMINIMIZED, "ExtMinimized"s, "Start the windows editor in the 'invisible' minimized window mode, but with enabled Pause Menu"s },
-   { OPTION_EDIT, "Edit"s, "[filename]  Load file into VP"s },
+   { OPTION_WIN_EDIT, "WinEdit"s, "[opt filename]  Start the Win32 editor, optionally loading the given file"s },
 #endif
-   { OPTION_LIVE_EDIT, "LiveEdit"s,
-      "[opt filename]  Start in live editor mode. if a filename is provided, loads it as the table to edit. WARNING Unstable feature only provided for early testing"s },
    { OPTION_PLAY, "Play"s, "[filename]  Load and play file"s },
    { OPTION_POVEDIT, "PovEdit"s, "[filename]  Load and run file in live editing mode, then export new pov on exit"s },
    { OPTION_POV, "Pov"s, "[filename]  Load, export pov and close"s },
@@ -508,7 +749,7 @@ static const CommandLineOption options[] = {
    { OPTION_FRONTEND_EXIT, "exit"s, ""s }, // (ab)used by frontend, not handled by us
    { OPTION_AUDIT, "Audit"s, "[table filename] Audit the table"s },
    { OPTION_CONVERT, "Convert"s, "[source path] [target path]  Convert a table between the .vpx and VPZ pack formats (a folder path selects folder pack mode)"s },
-   { OPTION_CAPTURE_ATTRACT, "CaptureAttract"s, "Capture an attract mode video"s },
+   { OPTION_CAPTURE_ATTRACT, "CaptureAttract"s, "Capture attract mode media (<frames> <fps> <table> [noloop], or <spec.json>)"s },
    { OPTION_CUSTOM1, "c1"s, "Custom value 1"s },
    { OPTION_CUSTOM2, "c2"s, "Custom value 2"s },
    { OPTION_CUSTOM3, "c3"s, "Custom value 3"s },
@@ -520,9 +761,6 @@ static const CommandLineOption options[] = {
    { OPTION_CUSTOM9, "c9"s, "Custom value 9"s },
    { OPTION_PREFPATH, "PrefPath"s, "[path]  Use a custom preferences path instead of default"s },
    { OPTION_LESSCPUTHREADS, "LessCPUthreads"s, "Limit the amount of parallel execution"s },
-#ifndef ENABLE_BGFX
-   { OPTION_GLES, "GLES"s, "[value]  Overrides the global emission scale (day/night setting, value range: 0.115..0.925) [Deprecated, uses ini serttings instead]"s },
-#endif
 };
 
 std::filesystem::path CommandLineProcessor::GetPathFromArg(const string& arg)
@@ -574,22 +812,20 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
 {
    g_app->SetCommandLineCustomSettingsFileName(""s);
 
+   const auto findOption = [](const char* arg)
+   {
+      for (size_t i2 = 0; i2 < std::size(options); ++i2)
+         if (StrCompareNoCase(arg, '-' + options[i2].arg) || StrCompareNoCase(arg, '/' + options[i2].arg))
+            return static_cast<option_names>(i2);
+      return option_names::OPTION_INVALID;
+   };
+
    std::filesystem::path tableIniFileName;
-   bool win32EditorMinimized = false;
-   bool win32EditorExtMinimized = false;
-   bool defaultToWin32Editor = true;
+   bool disablePauseMenu = false;
    std::vector<std::unique_ptr<AppCommand>> commands;
    for (int i = 1; i < nArgs; ++i) // skip szArglist[0], contains executable name
    {
-      option_names opt = option_names::OPTION_INVALID;
-      for (size_t i2 = 0; i2 < std::size(options); ++i2)
-      {
-         if (StrCompareNoCase(szArglist[i], '-' + options[i2].arg) || StrCompareNoCase(szArglist[i], '/' + options[i2].arg))
-         {
-            opt = static_cast<option_names>(i2);
-            break;
-         }
-      }
+      const option_names opt = findOption(szArglist[i]);
       switch (opt)
       {
       case OPTION_INVALID:
@@ -635,26 +871,6 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
          g_app->LimitMultiThreading();
          break;
 
-#ifndef ENABLE_BGFX
-      // FIXME remove as this is now handled by the ini system
-      case OPTION_GLES: // global emission scale parameter handling
-         if (i + 1 < nArgs)
-         {
-            const char* lpszStr;
-            if ((szArglist[i + 1][0] == '-') || (szArglist[i + 1][0] == '/'))
-               lpszStr = szArglist[i + 1] + 1;
-            else
-               lpszStr = szArglist[i + 1];
-            g_app->m_fgles = clamp(sz2f(lpszStr), 0.115f, 0.925f);
-            g_app->m_bgles = true;
-         }
-         else
-         {
-            OnCommandLineError("Command Line Error"s, "Missing global emission scale adjustment"s);
-         }
-         break;
-#endif
-
       case OPTION_CUSTOM1:
       case OPTION_CUSTOM2:
       case OPTION_CUSTOM3:
@@ -677,7 +893,6 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
 
       #ifdef VPX_HAS_REGISTERED_TYPELIB
       case OPTION_UNREGSERVER:
-         defaultToWin32Editor = false;
          VPApp::m_module.UpdateRegistryFromResource(IDR_VPINBALL, FALSE);
          if (VPApp::m_module.UnregisterServer(TRUE) != S_OK)
             ShowError("Unregister VP functions failed");
@@ -685,7 +900,6 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
          break;
 
       case OPTION_REGSERVER:
-         defaultToWin32Editor = false;
          VPApp::m_module.UpdateRegistryFromResource(IDR_VPINBALL, TRUE);
          if (VPApp::m_module.RegisterServer(TRUE) != S_OK)
             ShowError("Register VP functions failed");
@@ -693,15 +907,12 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
          break;
       #endif
 
-      #ifdef VPX_ENABLE_WIN32_EDITOR
+      // Deprecated, still accepted for frontend launchers: -Minimized keeps disabling the debugger with -Play
       case OPTION_MINIMIZED:
-         win32EditorMinimized = true;
+         disablePauseMenu = true;
          break;
-
       case OPTION_EXTMINIMIZED:
-         win32EditorExtMinimized = true;
          break;
-      #endif
 
       case OPTION_PREFPATH:
       {
@@ -738,36 +949,45 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
          commands.push_back(std::make_unique<ShowInfoAndExitCommand>("", "Visual Pinball "s + VP_VERSION_STRING_FULL_LITERAL, 0));
          break;
 
+      case OPTION_EDIT:
       case OPTION_LIVE_EDIT:
+#ifdef VPX_ENABLE_WIN32_EDITOR
+      case OPTION_WIN_EDIT:
+#endif
+      {
+         // The edit commands take an optional table filename: the next argument is taken as the
+         // table filename unless it is another option. A missing or invalid file is still passed
+         // along so the command can report the load failure and start without a table instead
+         // (only known option names are excluded, as absolute POSIX paths start with '/').
+         std::filesystem::path tableFileName;
          if (i + 1 < nArgs)
          {
-            const std::filesystem::path tableFileName = GetPathFromArg(szArglist[i + 1]);
-            // Take the next argument as the table filename unless it is another option. A missing or
-            // invalid file is still passed along so the command can report the load failure.
-            if (FileExists(tableFileName) || DirExists(tableFileName) || ((szArglist[i + 1][0] != '-') && (szArglist[i + 1][0] != '/')))
+            const std::filesystem::path candidate = GetPathFromArg(szArglist[i + 1]);
+            if (FileExists(candidate) || DirExists(candidate) || (szArglist[i + 1][0] != '-' && findOption(szArglist[i + 1]) == option_names::OPTION_INVALID))
             {
-               commands.push_back(std::make_unique<LiveEditCommand>(tableFileName));
+               tableFileName = candidate;
                i++;
             }
-            else
-            {
-               commands.push_back(std::make_unique<LiveEditCommand>());
-            }
          }
-         else
+         switch (opt)
          {
-            commands.push_back(std::make_unique<LiveEditCommand>());
+         case OPTION_LIVE_EDIT: commands.push_back(std::make_unique<LiveEditCommand>(tableFileName)); break;
+#ifdef VPX_ENABLE_WIN32_EDITOR
+         case OPTION_WIN_EDIT:
+         case OPTION_EDIT: commands.push_back(std::make_unique<Win32EditCommand>(tableFileName)); break;
+#else
+         case OPTION_EDIT: commands.push_back(std::make_unique<LiveEditCommand>(tableFileName)); break;
+#endif
+         default: break;
          }
          break;
+      }
 
       case OPTION_POVEDIT:
       case OPTION_PLAY:
       case OPTION_AUDIT:
       case OPTION_POV:
       case OPTION_EXTRACTVBS:
-      #ifdef VPX_ENABLE_WIN32_EDITOR
-         case OPTION_EDIT:
-      #endif
       {
          if (i + 1 >= nArgs)
          {
@@ -796,9 +1016,6 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
             case OPTION_AUDIT: commands.push_back(std::make_unique<AuditTableCommand>(tableFileName)); break;
             case OPTION_POV: commands.push_back(std::make_unique<ExportPOVCommand>(tableFileName)); break;
             case OPTION_EXTRACTVBS: commands.push_back(std::make_unique<ExportVBSCommand>(tableFileName)); break;
-            #ifdef VPX_ENABLE_WIN32_EDITOR
-            case OPTION_EDIT: commands.push_back(std::make_unique<Win32EditCommand>(tableFileName)); break;
-            #endif
             default: break;
             }
          }
@@ -807,6 +1024,21 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
 
       case OPTION_CAPTURE_ATTRACT:
       {
+         if (i + 1 < nArgs)
+         {
+            const std::filesystem::path specFileName = GetPathFromArg(szArglist[i + 1]);
+            if (lowerCase(PathToUTF8(specFileName.extension())) == ".json"s)
+            {
+               if (!FileExists(specFileName))
+               {
+                  OnCommandLineError("Command Line Error"s, "Capture specification file '" + PathToUTF8(specFileName) + "' was not found");
+                  exit(1);
+               }
+               commands.push_back(std::make_unique<CaptureAttractCommand>(specFileName));
+               i++;
+               break;
+            }
+         }
          if (i + 3 >= nArgs)
          {
             OnCommandLineError("Command Line Error"s, "Option '"s + szArglist[i] + "' must be followed by the number of frames to capture, the framerate and a valid table file path");
@@ -928,51 +1160,19 @@ void CommandLineProcessor::ProcessCommandLine(int nArgs, const char* szArglist[]
       }
    }
 
-   #ifdef VPX_ENABLE_WIN32_EDITOR
-   if (defaultToWin32Editor && commands.empty())
-      commands.push_back(std::make_unique<Win32EditCommand>());
-   #endif
-
    if (commands.size() > 1)
    {
       OnCommandLineError("Command Line Error"s, "Multiple command options specified. Please specify only one");
       exit(1);
    }
-   // With no actionable command (and no editor was opened above), show usage instead of starting up
-   // and immediately exiting with no output.
+   // Without an explicit command, start the frontend
    if (commands.empty())
-      commands.push_back(std::make_unique<ShowInfoAndExitCommand>("Visual Pinball Usage"s, GetCommandLineHelp(), 0));
+      commands.push_back(std::make_unique<FrontendCommand>());
    m_command = std::move(commands[0]);
 
-   #ifdef VPX_ENABLE_WIN32_EDITOR
-   if (win32EditorMinimized)
-   {
-      if (auto win32EditCmd = dynamic_cast<Win32EditCommand*>(m_command.get()); win32EditCmd)
-      {
-         win32EditCmd->m_minimized = true;
-         win32EditCmd->m_disablePauseMenu = true;
-      }
-      else
-      {
-         OnCommandLineError("Command Line Error"s, "Option '"s + options[OPTION_MINIMIZED].arg + "' must be used in conjunction with a command that uses the Win32 editor");
-         exit(1);
-      }
-   }
-
-   if (win32EditorExtMinimized)
-   {
-      if (auto win32EditCmd = dynamic_cast<Win32EditCommand*>(m_command.get()); win32EditCmd)
-      {
-         win32EditCmd->m_minimized = true;
-         win32EditCmd->m_disablePauseMenu = false;
-      }
-      else
-      {
-         OnCommandLineError("Command Line Error"s, "Option '"s + options[OPTION_EXTMINIMIZED].arg + "' must be used in conjunction with a command that uses the Win32 editor");
-         exit(1);
-      }
-   }
-   #endif
+   if (disablePauseMenu)
+      if (auto playCmd = dynamic_cast<PlayTableCommand*>(m_command.get()); playCmd)
+         playCmd->m_disablePauseMenu = true;
 
    if (!tableIniFileName.empty())
    {

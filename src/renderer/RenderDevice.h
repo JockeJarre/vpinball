@@ -17,6 +17,8 @@
 #include "RenderPass.h"
 #include "Window.h"
 
+#include <deque>
+
 #include <SDL3/SDL.h>
 
 #if defined(ENABLE_BGFX)
@@ -34,6 +36,11 @@
 #if defined(ENABLE_DX9)
 #define CHECKNVAPI(s) { NvAPI_Status hr = (s); if (hr != NVAPI_OK) { NvAPI_ShortString ss; NvAPI_GetErrorMessage(hr,ss); ShowError(ss); } }
 #endif
+
+namespace progschj
+{
+class ThreadPool;
+}
 
 void ReportFatalError(const HRESULT hr, const char *file, const int line);
 void ReportError(const string& errorText, const HRESULT hr, const char *file, const int line);
@@ -121,6 +128,7 @@ public:
    }
    RenderTarget* GetCurrentRenderTarget() const { assert(m_currentPass != nullptr); return m_currentPass->m_rt; }
    void SetRenderTarget(const string& passName, RenderTarget* rt, const bool useRTContent = true, const bool forceNewPass = false);
+   bool ResumePass(RenderPass* pass); // Continue submitting to a pass after rendering to other targets, if its render target was not rendered meanwhile
    void AddRenderTargetDependency(RenderTarget* rt, const bool needDepth = false);
    void AddRenderTargetDependencyOnNextRenderCommand(RenderTarget* rt);
    void Clear(const DWORD flags, const DWORD colorARGB);
@@ -130,7 +138,7 @@ public:
                          const int srcLayer = -1, const int dstLayer = -1);
    void DrawMesh(Shader* shader, const bool isTranparentPass, const Vertex3Ds& center, const float depthBias, std::shared_ptr<MeshBuffer> mb, const PrimitiveTypes type, const uint32_t startIndex, const uint32_t indexCount);
 #if defined(ENABLE_BGFX)
-   void DrawTransientMesh(Shader* shader, const bool isTransparentPass, const float depth, std::shared_ptr<UIListGeometry> geo, std::shared_ptr<MeshBuffer> mb, const PrimitiveTypes type,
+   void DrawTransientMesh(Shader* shader, const bool isTransparentPass, const float depth, std::shared_ptr<UIListGeometry> geo, const PrimitiveTypes type,
       const uint32_t startIndex, const uint32_t indexCount);
 #endif
    void DrawTexturedQuad(Shader* shader, const Vertex3D_TexelOnly* vertices, const bool isTransparent = false, const float depth = 0.f);
@@ -180,7 +188,14 @@ public:
 
    std::shared_ptr<MeshBuffer> GetQuadMeshBuffer() const { return m_quadMeshBuffer; }
 
-   void SetClipPlane(const vec4& plane);
+   // Clip plane (keeps dot(plane, pos) >= 0) in the space of the parts rendered next, with the model view projection they are rendered
+   // with (only used by DX9): use RenderView::SetClipPlane, which keeps it in sync with the reference space and reflection of the view
+   void SetClipPlane(const vec4& plane, const Matrix3D& modelViewProj);
+#if defined(ENABLE_DX9)
+   // DX9 clip planes are fixed function device state, expressed in clip space: SetClipPlane only records the plane, each draw
+   // command captures it with its render states and sets it on the device when it is executed (see RenderCommand::Execute)
+   const vec4& GetRecordedClipPlane() const { return m_recordedClipPlane; }
+#endif
 
    // Active (live on GPU) render state
    void ApplyRenderStates();
@@ -203,7 +218,8 @@ public:
 
    bool UseLowPrecision() const { return m_useLowPrecision; }
 
-   unsigned int m_vsyncCount = 0;
+   std::atomic<unsigned int> m_vsyncCount = 0; // Written by the asynchronous WaitForVSync thread, polled by the logic thread
+   std::atomic<int> m_pendingVSyncWaits = 0; // Asynchronous WaitForVSync threads still running (they write to this device: the destructor waits for them)
 
    vector<std::shared_ptr<SharedIndexBuffer>> m_pendingSharedIndexBuffers;
    vector<std::shared_ptr<SharedVertexBuffer>> m_pendingSharedVertexBuffers;
@@ -243,7 +259,23 @@ public:
    // Swap chain always has at least one output window (OpenGL & DX9 only supports one, DX10+/Metal/Vulkan support multiple)
    vector<VPX::Window*> m_outputWnd;
 
-   void CaptureScreenshot(const vector<VPX::Window*>& wnd, const vector<std::filesystem::path>& filename, const std::function<void(bool)>& callback, int frameDelay = 3);
+   // Color output settings, read once when the device is created (BGFX only). All swapchains are created with them, including the ones created
+   // later for ancillary windows, which must match the main one: changing them needs a new render device (see Player::CanSwitchTableInPlace)
+   int m_hdrOutputMode = 0; // Player.HDROutputColorSpace: 0 = HDR10 first then scRGB, 1 = scRGB first then HDR10
+   bool m_colorManagedSDR = false; // Player.ColorManagedSDR: request sRGB explicitly for SDR swapchains instead of the platform default
+   bool m_hdrAncillaryWindows = false; // Player.HDRAncillaryWindows: ancillary windows on a display in HDR mode use the main window HDR colorspace
+   // Evaluated at init (BGFX only): whether HDR output is allowed (playfield display in HDR mode, no VR, anaglyph stereo or video capture),
+   // and whether the backend supports scRGB output for the main window (used to only offer the color output settings that change something)
+   bool m_hdrOutputAllowed = false;
+   bool m_scRGBOutputSupported = false;
+
+   // Capture a mix of window backbuffers (non-null entries in wnd) and offscreen render targets (non-null entries in renderTargets)
+   uint32_t CaptureScreenshot(const vector<VPX::Window*>& wnd, const vector<RenderTarget*>& renderTargets, const vector<std::filesystem::path>& filename,
+      const std::function<void(bool)>& callback, int frameDelay = 3);
+   uint32_t GetLastIssuedScreenshotBatchId() const { return m_lastIssuedScreenshotBatchId.load(std::memory_order_acquire); }
+   // Drops the pending screenshot requests (without callback) and waits for the captured outputs being written and a callback being fired:
+   // afterwards, no screenshot file is written and no callback runs. For a requester's teardown (e.g. a cancelled media capture)
+   void AbortScreenshots();
 
    string m_GPU_name;
    string m_driver_name;
@@ -263,6 +295,9 @@ private:
    RenderPass* m_nextRenderCommandDependency = nullptr;
 
    RenderState m_current_renderstate, m_renderstate, m_defaultRenderState;
+#if defined(ENABLE_DX9)
+   vec4 m_recordedClipPlane { 0.f, 0.f, 0.f, 0.f }; // Clip space plane of the last SetClipPlane call (see GetRecordedClipPlane)
+#endif
    bool m_logNextFrame = false; // Output a log of next frame to main application log
 
 #if !defined(__STANDALONE__) && !defined(ENABLE_BGFX)
@@ -275,15 +310,87 @@ private:
    std::shared_ptr<Sampler> m_SMAAsearchTexture = nullptr;
    std::shared_ptr<Sampler> m_SMAAareaTexture = nullptr;
 
+   std::atomic_uint m_lastIssuedScreenshotBatchId { 0 };
    std::mutex m_screenshotMutex; // Guards the screenshot state below, shared between the logic thread (CaptureScreenshot) and the render thread (request loop & BGFX screenShot callback)
+#if !defined(ENABLE_BGFX)
    int m_screenshotFrameDelay = 0;
    bool m_screenshotSuccess = true;
    vector<VPX::Window*> m_screenshotWindow;
+   vector<RenderTarget*> m_screenshotRenderTarget;
    vector<std::filesystem::path> m_screenshotFilename;
    std::function<void(bool)> m_screenshotCallback = [](bool) { };
-   #if defined(ENABLE_BGFX)
+#endif
+#if defined(ENABLE_BGFX)
+   struct ScreenshotProcessJob
+   {
+      std::filesystem::path filename;
+      std::shared_ptr<const vector<uint8_t>> data;
+      uint32_t batchId = 0;
+      uint32_t width = 0, height = 0, pitch = 0;
+      bgfx::TextureFormat::Enum format = bgfx::TextureFormat::RGBA8;
+      bool yflip = false;
+      VPX::BackBufferColorSpace colorSpace = VPX::BackBufferColorSpace::SRGB; // Colorspace of the captured window backbuffer (SRGB for render targets)
+      float sdrWhiteNits = 80.f;
+   };
+   struct ScreenshotProcessResult
+   {
+      std::filesystem::path filename;
+      uint32_t batchId = 0;
+      bool success = false;
+   };
+   struct RenderTargetReadbackResource
+   {
+      RenderTarget* target = nullptr;
+      bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
+      vector<uint8_t> data;
+      int width = 0;
+      int height = 0;
+      bool inUse = false;
+   };
+   struct RenderTargetScreenshot
+   {
+      std::filesystem::path filename;
+      RenderTargetReadbackResource* resource = nullptr;
+      uint32_t readyFrame = 0;
+      bool pending = false;
+   };
+   struct ScreenshotBatch
+   {
+      uint32_t id = 0;
+      int outputsPending = 0;
+      int jobsPending = 0;
+      bool success = true;
+      std::function<void(bool)> callback;
+   };
+
+   // Capture ring: each output is an entry in the parallel vectors below, tagged with its batch.
+   // Batches complete independently once all of their outputs have been read back and processed.
+   uint32_t m_nextScreenshotBatchId = 1;
+   std::deque<ScreenshotBatch> m_screenshotBatches;
+   vector<uint32_t> m_screenshotBatchId;
+   vector<int> m_screenshotFrameDelay;
+   vector<VPX::Window*> m_screenshotWindow;
+   vector<RenderTarget*> m_screenshotRenderTarget;
+   vector<std::filesystem::path> m_screenshotFilename;
+   vector<RenderTargetScreenshot> m_screenshotTargetReadback;
+
+   std::unique_ptr<progschj::ThreadPool> m_screenshotProcessPool;
+   std::mutex m_screenshotCompletionMutex;
+   vector<ScreenshotProcessResult> m_screenshotProcessCompletions;
+   void QueueScreenshotProcessing(ScreenshotProcessJob&& job);
+   bool ProcessScreenshotJob(const ScreenshotProcessJob& job) const;
+   void ProcessScreenshotCompletions();
    void OnScreenshotCaptured(const char* filePath, uint32_t width, uint32_t height, uint32_t pitch, bgfx::TextureFormat::Enum format, const void* data, uint32_t size, bool yflip);
-   #if defined(ENABLE_XR)
+   std::deque<RenderTargetReadbackResource> m_renderTargetReadbackResources; // deque keeps resource pointers stable while new outputs are added
+   void ProcessScreenshotRequests(RenderTarget* vrRenderTarget = nullptr);
+   enum class ReadbackRequest { Issued, Retry, Failed };
+   ReadbackRequest RequestRenderTargetScreenshot(size_t index);
+   void FailScreenshotOutput(size_t index); // m_screenshotMutex held
+   // Held by the render thread while it queues captured pixels or fires batch callbacks, and by AbortScreenshots (recursive: a callback may capture again)
+   std::recursive_mutex m_screenshotHandoffMutex;
+   void ProcessRenderTargetScreenshots();
+   void DestroyRenderTargetScreenshotTextures();
+#if defined(ENABLE_XR)
    void RequestVRScreenshot(RenderTarget* vrRenderTarget, const std::filesystem::path& filename);
    void ProcessVRScreenshot();
    bgfx::TextureHandle m_vrScreenshotTex = BGFX_INVALID_HANDLE;
@@ -292,15 +399,33 @@ private:
    uint16_t m_vrScreenshotWidth = 0;
    uint16_t m_vrScreenshotHeight = 0;
    std::filesystem::path m_vrScreenshotFilename;
-   #endif
-   #endif
+#endif
+#endif
 
-   uint64_t m_presentTimestampReference = 0;
+   std::atomic<uint64_t> m_presentTimestampReference = 0; // Also written by the asynchronous WaitForVSync thread
 
 #if defined(ENABLE_BGFX)
 public:
    void NextView();
    void ResetActiveView();
+
+   enum class BGFXUniformCacheMode
+   {
+      Disabled,
+      PerFrameConservative,
+      MetalAlwaysCommit,
+   };
+
+   bool IsUniformCacheEnabled() const { return m_uniformCacheMode != BGFXUniformCacheMode::Disabled; }
+   bool TrySkipUniformUpload(bgfx::UniformHandle handle, uint64_t revision, const uint8_t* data, size_t size);
+   void CommitUniformUpload(bgfx::UniformHandle handle, uint64_t revision, const uint8_t* data, size_t size);
+   void InvalidateUniformCache();
+   void ConfigureUniformCacheBackend();
+
+   unsigned int Perf_GetUniformCacheFastHits() const { return m_frameUniformCacheFastHits; }
+   unsigned int Perf_GetUniformCacheShadowHits() const { return m_frameUniformCacheShadowHits; }
+   unsigned int Perf_GetUniformCacheUploads() const { return m_frameUniformCacheUploads; }
+   unsigned int Perf_GetUniformCacheSkippedBytes() const { return m_frameUniformCacheSkippedBytes; }
 
    bgfx::ProgramHandle m_program = BGFX_INVALID_HANDLE; // Bound program for next draw submission
    bgfx::VertexLayout* m_pVertexTexelDeclaration = nullptr;
@@ -331,7 +456,23 @@ public:
 
 private:
    void SubmitAndFlipFrame(bool present);
-   bgfx::TextureFormat::Enum SelectBackBufferFormat(const VPX::Window* wnd, bgfx::TextureFormat::Enum defaultFormat, bool isWCG) const;
+
+   struct UniformCacheEntry
+   {
+      uint64_t revision = 0;
+      uint32_t generation = 0;
+      vector<uint8_t> bytes;
+   };
+   vector<UniformCacheEntry> m_uniformCache;
+   uint32_t m_uniformCacheGeneration = 1;
+   BGFXUniformCacheMode m_uniformCacheMode = BGFXUniformCacheMode::Disabled;
+   unsigned int m_curUniformCacheFastHits = 0, m_frameUniformCacheFastHits = 0;
+   unsigned int m_curUniformCacheShadowHits = 0, m_frameUniformCacheShadowHits = 0;
+   unsigned int m_curUniformCacheUploads = 0, m_frameUniformCacheUploads = 0;
+   unsigned int m_curUniformCacheSkippedBytes = 0, m_frameUniformCacheSkippedBytes = 0;
+
+   // hdrFormat is the backbuffer format to favor for HDR output (RGB10A2 for HDR10, RGBA16F for scRGB), or Count for SDR output
+   bgfx::TextureFormat::Enum SelectBackBufferFormat(const VPX::Window* wnd, bgfx::TextureFormat::Enum defaultFormat, bgfx::TextureFormat::Enum hdrFormat) const;
    static colorFormat BGFXtoVPXTextureFormat(bgfx::TextureFormat::Enum format);
    static void RenderThread(RenderDevice* rd, bgfx::Init init);
    void BGFXDesktopRenderLoop(const bgfx::Init& init);

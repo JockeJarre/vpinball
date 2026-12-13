@@ -88,12 +88,19 @@ public:
    void LoadConfig(const string& szRomName);
    void Unload();
    bool IsRunning() const { return m_B2SPluginEventStream != nullptr; }
+   enum class Engine { PinUP15, PinUP20 };
+   Engine GetEngine() const { return m_engine; }
+   int GetSSFVolume() const { return m_ssfVolume; }
+   int m_fadeOutCounter = 255;
+   int m_labelShadowType = 0;
+   int m_labelShadowColor = 0x808080;
    const std::filesystem::path& GetPath() const { return m_szPath; }
    bool AddScreen(std::shared_ptr<PUPScreen> pScreen);
    bool AddScreen(int screenNum);
    std::shared_ptr<PUPScreen> GetScreen(int screenNum, bool logMissing = false) const;
-   void SendScreenToBack(const PUPScreen* screen);
-   void SendScreenToFront(const PUPScreen* screen);
+   enum class Layer { Window, Labels };
+   void RaiseLayer(PUPScreen* screen, Layer layer);
+   void LowerLayer(PUPScreen* screen, Layer layer);
    bool AddFont(std::unique_ptr<PUPFont> pFont, const string& szFilename);
    PUPFont* GetFont(const string& szFont);
 
@@ -124,11 +131,20 @@ private:
    float m_mainVolume = 1.f;
    std::filesystem::path m_szRootPath;
    std::filesystem::path m_szPath;
+   Engine m_engine = Engine::PinUP15;
+   int m_ssfVolume = 100;
    string m_szRomName;
    // Controller the event stream is bound to, m_controllerGameId backing its gameId pointer
    ControllerDef m_controller {};
    string m_controllerGameId;
    vector<std::shared_ptr<PUPScreen>> m_screenOrder;
+   struct ZLayer
+   {
+      PUPScreen* screen;
+      Layer layer;
+   };
+   vector<ZLayer> m_zOrder;
+   bool m_loadingScreens = false;
    ankerl::unordered_dense::map<int, std::shared_ptr<PUPScreen>> m_screenMap;
    PUPSoundBank m_sounds { this };
    vector<std::unique_ptr<PUPFont>> m_fonts;

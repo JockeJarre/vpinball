@@ -145,6 +145,10 @@ void HitTarget::SetDefaults(const bool fromMouseClick)
    LinkProp(m_d.m_reflectionEnabled, ReflectionEnabled);
    LinkProp(m_timerEnabled, TimerEnabled);
    LinkProp(m_timerInterval, TimerInterval);
+   // A negative drop speed (the setting's default) selects the default of the target type
+   LinkProp(m_d.m_dropSpeed, DropSpeed);
+   if (m_d.m_dropSpeed < 0.f)
+      m_d.m_dropSpeed = (m_d.m_targetType == DropTargetBeveled || m_d.m_targetType == DropTargetSimple || m_d.m_targetType == DropTargetFlatSimple) ? 0.5f : 0.2f;
    SetDefaultPhysics(fromMouseClick);
 }
 
@@ -176,6 +180,7 @@ void HitTarget::WriteRegDefaults()
    LinkProp(m_d.m_disableLightingTop, DisableLighting);
    LinkProp(m_d.m_disableLightingBelow, DisableLightingBelow);
    LinkProp(m_d.m_raiseDelay, RaiseDelay);
+   LinkProp(m_d.m_dropSpeed, DropSpeed);
    LinkProp(m_d.m_elasticity, Elasticity);
    LinkProp(m_d.m_elasticityFalloff, ElasticityFalloff);
    LinkProp(m_d.m_friction, Friction);
@@ -224,10 +229,13 @@ void HitTarget::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
    m_hitEvent = false;
 
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
    TransformVertices();
+
+   // The UI quadtree is a single quadtree in the playfield space: UI colliders bake the part's reference space transform
+   const Matrix3D uiSpace = isUI ? m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform : Matrix3D::MatrixIdentity();
 
    if (m_d.m_targetType == DropTargetBeveled || m_d.m_targetType == DropTargetFlatSimple || m_d.m_targetType == DropTargetSimple)
    {
@@ -243,8 +251,8 @@ void HitTarget::PhysicSetup(PhysicsEngine* physics, const bool isUI)
          const unsigned int i2 = m_indices[i + 2];
 
          const Vertex3Ds rgv3D[3] = { // NB: HitTriangle wants CCW vertices, but for rendering we have them in CW order
-            Vertex3Ds(m_hitUIVertices[i0].x, m_hitUIVertices[i0].y, m_hitUIVertices[i0].z), Vertex3Ds(m_hitUIVertices[i2].x, m_hitUIVertices[i2].y, m_hitUIVertices[i2].z),
-            Vertex3Ds(m_hitUIVertices[i1].x, m_hitUIVertices[i1].y, m_hitUIVertices[i1].z)
+            uiSpace * Vertex3Ds(m_hitUIVertices[i0].x, m_hitUIVertices[i0].y, m_hitUIVertices[i0].z),
+            uiSpace * Vertex3Ds(m_hitUIVertices[i2].x, m_hitUIVertices[i2].y, m_hitUIVertices[i2].z), uiSpace * Vertex3Ds(m_hitUIVertices[i1].x, m_hitUIVertices[i1].y, m_hitUIVertices[i1].z)
          };
          HitTriangle *ht = new HitTriangle(this, rgv3D, physics->GetPhysicProfile());
          if (ht->IsDegenerate())
@@ -280,9 +288,7 @@ void HitTarget::PhysicSetup(PhysicsEngine* physics, const bool isUI)
             vert.z *= m_d.m_vSize.z;
             vert = fullMatrix * vert;
 
-            rgv3D[i].x = vert.x + m_d.m_vPosition.x;
-            rgv3D[i].y = vert.y + m_d.m_vPosition.y;
-            rgv3D[i].z = vert.z + m_d.m_vPosition.z;
+            rgv3D[i] = uiSpace * Vertex3Ds(vert.x + m_d.m_vPosition.x, vert.y + m_d.m_vPosition.y, vert.z + m_d.m_vPosition.z);
          }
 
          for (unsigned int i = 0; i < num_dropTargetHitPlaneIndices; i += 3)
@@ -322,8 +328,8 @@ void HitTarget::PhysicSetup(PhysicsEngine* physics, const bool isUI)
          const unsigned int i2 = m_indices[i + 2];
 
          const Vertex3Ds rgv3D[3] = { // NB: HitTriangle wants CCW vertices, but for rendering we have them in CW order
-            Vertex3Ds(m_hitUIVertices[i0].x, m_hitUIVertices[i0].y, m_hitUIVertices[i0].z), Vertex3Ds(m_hitUIVertices[i2].x, m_hitUIVertices[i2].y, m_hitUIVertices[i2].z),
-            Vertex3Ds(m_hitUIVertices[i1].x, m_hitUIVertices[i1].y, m_hitUIVertices[i1].z)
+            uiSpace * Vertex3Ds(m_hitUIVertices[i0].x, m_hitUIVertices[i0].y, m_hitUIVertices[i0].z),
+            uiSpace * Vertex3Ds(m_hitUIVertices[i2].x, m_hitUIVertices[i2].y, m_hitUIVertices[i2].z), uiSpace * Vertex3Ds(m_hitUIVertices[i1].x, m_hitUIVertices[i1].y, m_hitUIVertices[i1].z)
          };
          HitTriangle *ht = new HitTriangle(this, rgv3D, physics->GetPhysicProfile());
          if (ht->IsDegenerate())
@@ -345,6 +351,7 @@ void HitTarget::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 
 void HitTarget::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
+   ReleaseHitObjects(isUI);
    if (!isUI)
       m_vhoCollidable.clear();
 }
@@ -382,7 +389,7 @@ void HitTarget::SetupHitObject(PhysicsEngine* physics, HitObject *obj, const boo
    obj->m_obj = (IFireEvents*)this;
    obj->m_fe = setHitObject && m_d.m_hitEvent;
 
-   physics->AddCollider(obj, isUI);
+   AddHitObject(physics, obj, isUI);
 
    if (!isUI)
       m_vhoCollidable.push_back(obj);	//remember hit components of primitive

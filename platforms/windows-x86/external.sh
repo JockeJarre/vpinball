@@ -31,6 +31,7 @@ echo "  LIBVNI_SHA: ${LIBVNI_SHA}"
 echo "  LIBALTSOUND_SHA: ${LIBALTSOUND_SHA}"
 echo "  LIBDOF_SHA: ${LIBDOF_SHA}"
 echo "  FFMPEG_SHA: ${FFMPEG_SHA}"
+echo "  X264_SHA: ${X264_SHA}"
 echo "  LIBMYSOFA_SHA: ${LIBMYSOFA_SHA}"
 echo "  LIBOGG_SHA: ${LIBOGG_SHA}"
 echo "  LIBOPUS_SHA: ${LIBOPUS_SHA}"
@@ -160,7 +161,7 @@ if [ "${BGFX_EXPECTED_SHA}" != "${BGFX_FOUND_SHA}" ]; then
 
    curl -sL https://github.com/bkaradzic/bgfx.cmake/releases/download/v${BGFX_CMAKE_VERSION}/bgfx.cmake.v${BGFX_CMAKE_VERSION}.tar.gz -o bgfx.cmake.v${BGFX_CMAKE_VERSION}.tar.gz
    tar xzf bgfx.cmake.v${BGFX_CMAKE_VERSION}.tar.gz
-   curl -sL https://github.com/vbousquet/bgfx/archive/${BGFX_PATCH_SHA}.tar.gz -o bgfx-${BGFX_PATCH_SHA}.tar.gz
+   curl -sL https://github.com/vpinball/bgfx/archive/${BGFX_PATCH_SHA}.tar.gz -o bgfx-${BGFX_PATCH_SHA}.tar.gz
    tar xzf bgfx-${BGFX_PATCH_SHA}.tar.gz
    cd bgfx.cmake
    rm -rf bgfx
@@ -507,10 +508,55 @@ if [ "${LIBDOF_EXPECTED_SHA}" != "${LIBDOF_FOUND_SHA}" ]; then
 fi
 
 #
+# build x264
+#
+
+# x264 is statically linked into the FFmpeg binaries to provide in-process H.264 encoding
+X264_EXPECTED_SHA="${X264_SHA}_002"
+X264_FOUND_SHA="$([ -f x264/cache.txt ] && cat x264/cache.txt || echo "")"
+
+if [ "${X264_EXPECTED_SHA}" != "${X264_FOUND_SHA}" ]; then
+   echo "Building x264. Expected: ${X264_EXPECTED_SHA}, Found: ${X264_FOUND_SHA}"
+
+   rm -rf x264
+   mkdir x264
+   cd x264
+
+   curl -sL https://code.videolan.org/videolan/x264/-/archive/${X264_SHA}/x264-${X264_SHA}.tar.gz -o x264-${X264_SHA}.tar.gz
+   tar xzf x264-${X264_SHA}.tar.gz
+   mv x264-${X264_SHA} x264
+   cd x264
+   CURRENT_DIR="$(pwd)"
+   "${MSYS2_PATH}/usr/bin/bash.exe" -l -c "
+      cd \"${CURRENT_DIR}\" &&
+      ./configure \
+         --prefix=\"${CURRENT_DIR}/../install\" \
+         --host=i686-w64-mingw32 \
+         --extra-cflags=-m32 \
+         --extra-ldflags=-m32 \
+         --enable-static \
+         --enable-pic \
+         --disable-cli \
+         --disable-opencl &&
+      make -j$(nproc) &&
+      make install
+   "
+   cd ..
+
+   echo "$X264_EXPECTED_SHA" > cache.txt
+
+   cd ..
+fi
+
+#
 # build ffmpeg
 #
 
-FFMPEG_EXPECTED_SHA="${FFMPEG_SHA}_001"
+# Local media decoding and H.264/F4V capture encoding only: no network (protocols, TLS). Library autodetection is off, so
+# what happens to be installed on the build machine is never linked in (libcurl was, with FFmpeg 9.1)
+# Windows: native threads, and the MinGW runtime (libgcc, winpthread) and zlib linked statically, so the DLLs only
+# depend on system DLLs
+FFMPEG_EXPECTED_SHA="${FFMPEG_SHA}_${X264_SHA}_005"
 FFMPEG_FOUND_SHA="$([ -f ffmpeg/cache.txt ] && cat ffmpeg/cache.txt || echo "")"
 
 if [ "${FFMPEG_EXPECTED_SHA}" != "${FFMPEG_FOUND_SHA}" ]; then
@@ -527,17 +573,28 @@ if [ "${FFMPEG_EXPECTED_SHA}" != "${FFMPEG_FOUND_SHA}" ]; then
    CURRENT_DIR="$(pwd)"
    "${MSYS2_PATH}/usr/bin/bash.exe" -l -c "
       cd \"${CURRENT_DIR}\" &&
-      ./configure \
+      PKG_CONFIG_PATH=\"${CURRENT_DIR}/../../x264/install/lib/pkgconfig\" ./configure \
          --enable-shared \
          --disable-static \
          --disable-programs \
+         --disable-autodetect \
+         --enable-zlib \
+         --enable-gpl \
+         --enable-version3 \
+         --enable-libx264 \
+         --enable-w32threads \
+         --disable-network \
+         --disable-encoders \
+         --enable-encoder=libx264 \
+         --disable-muxers \
+         --enable-muxer=f4v \
          --disable-doc \
          --disable-debug \
          --disable-avdevice \
          --disable-avfilter \
          --arch=\"x86\" \
          --extra-cflags=\"-m32\" \
-         --extra-ldflags=\"-m32\" &&
+         --extra-ldflags=\"-m32 -static\" &&
       make -j$(nproc)
    "
    cd ..
@@ -571,7 +628,8 @@ if [ "${ZLIB_EXPECTED_SHA}" != "${ZLIB_FOUND_SHA}" ]; then
       -G "Visual Studio 18 2026" \
       -A Win32 \
       -DBUILD_SHARED_LIBS=OFF \
-      -DZLIB_BUILD_EXAMPLES=OFF \
+      -DZLIB_BUILD_SHARED=OFF \
+      -DZLIB_BUILD_TESTING=OFF \
       -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded\$<\$<CONFIG:Debug>:Debug>" \
       -B build
    cmake --build build --config ${BUILD_TYPE}
@@ -688,7 +746,7 @@ if [ "${LIBMYSOFA_EXPECTED_SHA}" != "${LIBMYSOFA_FOUND_SHA}" ]; then
       -DCMAKE_POLICY_DEFAULT_CMP0091=NEW \
       -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded\$<\$<CONFIG:Debug>:Debug>" \
       -DZLIB_INCLUDE_DIR="$PWD/../../zlib/zlib" \
-      -DZLIB_LIBRARY="$PWD/../../zlib/zlib/build/${BUILD_TYPE}/zlibstatic.lib" \
+      -DZLIB_LIBRARY="$PWD/../../zlib/zlib/build/${BUILD_TYPE}/libzs.lib" \
       -B build
    cmake --build build --config ${BUILD_TYPE}
    cp build/src/mysofa_export.h src/hrtf
@@ -831,15 +889,12 @@ for LIB in avcodec avformat avutil swresample swscale; do
    cp ffmpeg/ffmpeg/${DIR}/*.h ../../../third-party/include/${DIR}
 done
 
-cp "${MSYS2_PATH}/mingw32/bin/zlib1.dll" ../../../third-party/runtime-libs/windows-x86
-cp "${MSYS2_PATH}/mingw32/bin/libiconv-2.dll" ../../../third-party/runtime-libs/windows-x86
+# MinGW runtime of the DMDUtil/DOF plugins' libserialport and libftdi1 (FFmpeg links it statically)
 cp "${MSYS2_PATH}/mingw32/bin/libwinpthread-1.dll" ../../../third-party/runtime-libs/windows-x86
-cp "${MSYS2_PATH}/mingw32/bin/liblzma-5.dll" ../../../third-party/runtime-libs/windows-x86
-cp "${MSYS2_PATH}/mingw32/bin/libbz2-1.dll" ../../../third-party/runtime-libs/windows-x86
 cp "${MSYS2_PATH}/mingw32/bin/libgcc_s_dw2-1.dll" ../../../third-party/runtime-libs/windows-x86
 cp "${MSYS2_PATH}/mingw32/bin/libstdc++-6.dll" ../../../third-party/runtime-libs/windows-x86
 
-cp zlib/zlib/build/${BUILD_TYPE}/zlibstatic.lib ../../../third-party/build-libs/windows-x86
+cp zlib/zlib/build/${BUILD_TYPE}/libzs.lib ../../../third-party/build-libs/windows-x86/zlibstatic.lib
 
 cp libmysofa/libmysofa/build/src/${BUILD_TYPE}/mysofa.lib ../../../third-party/build-libs/windows-x86
 cp libmysofa/libmysofa/src/hrtf/mysofa.h ../../../third-party/include

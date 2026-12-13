@@ -5,6 +5,8 @@
 #pragma once
 
 
+#include "core/SceneLayout.h"
+#include <optional>
 #include "core/ScriptInterpreter.h"
 #include "physics/physconst.h"
 #include "math/bbox.h"
@@ -89,6 +91,7 @@ public:
    virtual void OnScriptableRemoved(IScriptable *scriptable) = 0;
    virtual void OnScriptableRenamed(IScriptable *scriptable, const string &newName) = 0; // Must be called before the rename, as the code view finds the item by its current name
    virtual void SetScript(const string &script) = 0;
+   virtual void OnScriptChanged() = 0; // m_script_text was changed by another editor (live editor script pane): the code view takes it, keeping its undo history
    virtual void OnScriptError(ScriptInterpreter::ErrorType type, int line, int column, const string &description, const vector<string> &stackDump) = 0;
 
    // The table was saved at the given level: records the undo clean point and updates the script save state
@@ -447,7 +450,14 @@ public:
    STDMETHOD(GetPredefinedValue)(DISPID dispID, DWORD dwCookie, VARIANT *pVarOut, IEditable *piedit);
 #pragma endregion
 
-   HRESULT Save(VPXFileFeedback &feedback);
+   HRESULT Save(VPXFileFeedback &feedback) { return SaveAs(m_filename, feedback); }
+   // PrepareSave, WriteTableFile, then OnSaved on success: the table only takes target as its file once saved
+   HRESULT SaveAs(const std::filesystem::path &target, VPXFileFeedback &feedback);
+   // Save steps, so that the write may run on a worker thread: PrepareSave and OnSaved change the table, WriteTableFile only reads it.
+   // WriteTableFile returns the file written (.vpx for a .vpt or extensionless target); a target ending with a separator is a folder pack
+   void PrepareSave();
+   HRESULT WriteTableFile(const std::filesystem::path &target, VPXFileFeedback &feedback, std::filesystem::path &savedPath);
+   void OnSaved(const std::filesystem::path &savedPath);
    HRESULT SaveToStorage(InMemStructuredStorage *pstg, VPXFileFeedback &feedback);
    // Saves the table as a VPZ pack: a folder when path is a directory (or has no extension),
    // a zip archive otherwise (".vpz" extension expected)
@@ -598,7 +608,17 @@ public:
    bool IsLocked() const { return (m_tablelocked & 1) != 0; }
    void ToggleLock() { m_tablelocked++; }
 
-   bool TournamentModePossible() const { return IsLocked() && GetDirtyState() == SaveDirtyState::Clean && m_external_script_name.empty(); }
+   bool TournamentModePossible() const;
+   // Tournament: checksum of the table file (or folder pack) when loaded or saved locked (see VPX::TournamentFile)
+   std::optional<unsigned int> m_loadedFileChecksum;
+   // Tournament: script files the game of a locked table loaded (lower case file name, file, checksum when loaded)
+   struct LoadedScript
+   {
+      string name;
+      std::filesystem::path path;
+      unsigned int checksum;
+   };
+   vector<LoadedScript> m_loadedScripts;
 
    // Override automatic ini path (used for commandline override)
    void SetSettingsFileName(const std::filesystem::path &path)
@@ -725,6 +745,7 @@ public:
 
    float m_difficulty = 0.2f; // table difficulty Level
    float m_globalDifficulty;  // global difficulty, i.e. table difficulty optionally overriden by settings
+   void UpdateGlobalDifficulty();
 
    string m_image;
    string m_playfieldMaterial;
@@ -802,16 +823,13 @@ public:
    float m_AOScale;
    float m_SSRScale;
    float m_groundToLockbarHeight = CMTOVPU(91.f); // Height of lockbar from ground (corresponding to cab model for VR)
-   Matrix3D GetDefaultPlayfieldToCabMatrix() const
-   {
-      // Default transform from the room/cabinet reference spaces to the playfield space, built
-      // from the table authored data only: the playfield surface sits at the authored lockbar
-      // height minus the glass distance above the ground, and is inclined by the authored slope
-      // around its front (lockbar) edge. User space adjustments (cabinet scaling, room placement,
-      // slope override, ...) are only applied in VR (see VRDevice::UpdateVRPosition / ComputeVRSpaces).
-      return Matrix3D::MatrixTranslate(0.f, -m_bottom, -(m_groundToLockbarHeight - m_glassBottomHeight)) * Matrix3D::MatrixRotateX(ANGTORAD(GetPlayfieldSlope()))
-         * Matrix3D::MatrixTranslate(0.f, m_bottom, 0.f);
-   }
+
+   // How the scene is laid out between the playfield and the room (authored cabinet geometry plus
+   // the session's room positioning adjustments): the single definition the renderer folds into the
+   // MVP chain and the parts bake into their UI colliders (see SceneLayout)
+   SceneLayout m_sceneLayout { this };
+   SceneLayout &GetSceneLayout() { return m_sceneLayout; }
+   const SceneLayout &GetSceneLayout() const { return m_sceneLayout; }
 
    float m_playfieldReflectionStrength; // default (implicit) playfield reflection strength (0 to disable playfield reflection)
 
@@ -820,7 +838,7 @@ public:
    bool m_enableSSR;
    float m_bloom_strength;
 
-   volatile std::atomic<bool> m_savingActive = false;
+   std::atomic<bool> m_savingActive = false;
 
    bool m_renderSolid = true;
    bool m_renderDecals = true;

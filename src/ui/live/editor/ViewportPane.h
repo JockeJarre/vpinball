@@ -44,6 +44,11 @@ public:
    void OnUnhosted() override;
    void CancelGizmoDrag() override;
 
+   // Sets the parts' display state for this pane's render pass (called by the editor while this
+   // pane's render view is being prepared, before it records the scene): a render preview applies
+   // the play state visibility, the other views the editor's UI visibility
+   void PrepareScene();
+
    // Renders the scene parts for this pane's render pass (called by the editor while this pane's
    // render view is being recorded): filtered by the pane's own camera mode and shading setup
    void Render3D();
@@ -52,7 +57,7 @@ public:
    void SetRendering(const bool on)
    {
       if (m_view != nullptr)
-         m_view->m_renderScene = on;
+         m_view->SetRenderScene(on);
    }
 
    // The pane's camera definition (mode, pose and shading), owned by the pane
@@ -98,7 +103,14 @@ public:
    void RayCastParts(const ImVec2& mousePos, vector<HitTestResult>& vhoHit); // Pick the colliders under the mouse (filtered by pickability)
    void HitTestMarkers(const ImVec2& mousePos, vector<std::pair<float, std::shared_ptr<EditorUIPart>>>& hits)
       const; // Pick the parts the collider ray cast cannot hit (collider-less parts, edge-on flat colliders) by screen space, sorted by depth along the pick ray
-   Vertex2D UnprojectToPlane(const ImVec2& mousePos, float z) const; // Display px -> table plane point at the given Z
+   Vertex2D UnprojectToPlane(const ImVec2& mousePos, float z) const; // Display px -> point of the plane at the given Z of the view's current reference space
+   // Display px -> point of the plane at the given Z of another reference space (viewToSpace maps the view's current space to it)
+   Vertex2D UnprojectToPlane(const ImVec2& mousePos, float z, const Matrix3D& viewToSpace) const;
+   // Reference spaces of the overlays & picking: the pane's view keeps the space reference of the
+   // last part recorded into it (see RenderView::SetSpaceReference), so coordinates expressed in a
+   // part's own reference space must be re-expressed to project at their true position
+   Matrix3D ViewSpaceTransform() const; // The pane view's current reference space -> playfield space
+   Matrix3D PartSpaceToView(const IEditable* editable) const; // A part's reference space -> the view's space
    DragPoint* HitTestDragPoint(const ImVec2& mousePos) const; // Drag point of the edited curve under the mouse
    bool HitTestEditCenter(const ImVec2& mousePos) const; // Is the mouse on the edited part's center point
    bool SetupOverlay(LiveRenderContext* ctx, ImDrawList* drawList) const; // Pane projection + image clip rect, false when it cannot project
@@ -189,6 +201,7 @@ public:
       unsigned axisMask = 0x7; // Axes the op currently applies to (bit 0/1/2 = X/Y/Z); restricted to the context axes
       bool constrained = false; // Whether an axis (or plane, with two bits set) constraint is active
       Matrix3D startTransform; // Selection transform snapshot at op start (its position is the pivot)
+      Matrix3D toView = Matrix3D::MatrixIdentity(); // The op's selection space -> the view's reference space
       Vertex3Ds pivot; // Table-space pivot point
       ImVec2 startMouse; // Display px of the mouse at activation
       Vertex3Ds grabStartPoint; // Mouse ray / pivot view-plane intersection at activation (free grab)
@@ -253,8 +266,7 @@ private:
    static void GetViewOrientation(PredefinedView view, vec3& dir, vec3& up); // Orbit dir/up of a predefined view
 
    // Reference space axes (an axes/plane reference of a reference space: playfield bounds & glass
-   // box, or infinite room axes — the cabinet & cabinet feet spaces share the room transform in
-   // live edit as they only differ by the user space settings which are not applied there)
+   // box, or infinite room axes)
    struct SpaceAxes
    {
       std::shared_ptr<MeshBuffer> mesh;
@@ -263,7 +275,8 @@ private:
       Vertex3Ds center { 0.f, 0.f, 0.f };
    };
    const SpaceAxes* EnsureSpaceAxesMesh(PartGroupData::SpaceReference space); // (Re)build the reference mesh when the space or the table bounds changed
-   SpaceAxes m_spaceAxes[2]; // [0] playfield space, [1] room space (also cabinet & cabinet feet)
+   void RenderSceneParts(LiveRenderContext& ctx); // Updates the parts' display state through their UI part renders (a render preview covers every part, the other views their domain's)
+   SpaceAxes m_spaceAxes[2]; // [0] playfield space, [1] room space
 
    // Sidebar (N): per-pane Blender-style N panel, persisted inside the leaf's setup (see SaveSetup)
    ViewportSidebar m_sidebar;

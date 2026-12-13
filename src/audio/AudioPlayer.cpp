@@ -11,7 +11,10 @@
 
 #define MA_ENABLE_ONLY_SPECIFIC_BACKENDS
 #define MA_ENABLE_CUSTOM
+#pragma push_macro("__forceinline")
+#undef __forceinline
 #include "miniaudio/extras/stb_vorbis.c"
+#pragma pop_macro("__forceinline")
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio/miniaudio.h"
 #include "miniaudio/extras/miniaudio_libopus.h"
@@ -53,6 +56,7 @@ void AddOpusDecoder(ma_decoder_config& config)
    config.customBackendCount = static_cast<ma_uint32>(std::size(g_customBackends));
 }
 
+bool IsOpusBackend(const ma_decoder& decoder) { return decoder.pBackendVTable == &g_opusBackend; }
 }
 
 // Simple SDL3 backend for miniaudio, derived from miniaudio's backend example
@@ -63,6 +67,9 @@ struct ma_device_ex
    SDL_AudioDeviceID deviceID;
    SDL_AudioStream* stream;
    vector<uint8_t> buffer;
+   // u8/s16 device: its format. miniaudio renders f32 into floatBuffer for it, converted with dither in ma_audio_callback_playback__sdl
+   ma_format ditherFormat = ma_format_unknown;
+   vector<float> floatBuffer;
 };
 
 static ma_result ma_context_enumerate_devices__sdl(ma_context* pContext, ma_enum_devices_callback_proc callback, void* pUserData)
@@ -136,10 +143,21 @@ void ma_audio_callback_playback__sdl(void* pUserData, SDL_AudioStream* stream, i
    auto pDevice = static_cast<ma_device_ex*>(pUserData);
    if ((int)pDevice->buffer.size() < total_amount)
       pDevice->buffer.resize(total_amount);
-   const int sizePerMAFrame = ma_get_bytes_per_frame(pDevice->device.playback.internalFormat, pDevice->device.playback.internalChannels);
-   const int nFrames = total_amount / sizePerMAFrame;
-   ma_device__read_frames_from_client(&pDevice->device, nFrames, pDevice->buffer.data());
-   SDL_PutAudioStreamData(stream, pDevice->buffer.data(), nFrames * sizePerMAFrame);
+   const ma_uint32 channels = pDevice->device.playback.internalChannels;
+   const ma_format sdlFormat = (pDevice->ditherFormat != ma_format_unknown) ? pDevice->ditherFormat : pDevice->device.playback.internalFormat;
+   const int sizePerSDLFrame = ma_get_bytes_per_frame(sdlFormat, channels);
+   const int nFrames = total_amount / sizePerSDLFrame;
+   if (pDevice->ditherFormat != ma_format_unknown)
+   {
+      // miniaudio's conversion to u8/s16 does not dither: it renders f32 (see ma_device_init__sdl), converted here with TPDF dither
+      if (pDevice->floatBuffer.size() < static_cast<size_t>(nFrames) * channels)
+         pDevice->floatBuffer.resize(static_cast<size_t>(nFrames) * channels);
+      ma_device__read_frames_from_client(&pDevice->device, nFrames, pDevice->floatBuffer.data());
+      ma_convert_pcm_frames_format(pDevice->buffer.data(), pDevice->ditherFormat, pDevice->floatBuffer.data(), ma_format_f32, nFrames, channels, ma_dither_mode_triangle);
+   }
+   else
+      ma_device__read_frames_from_client(&pDevice->device, nFrames, pDevice->buffer.data());
+   SDL_PutAudioStreamData(stream, pDevice->buffer.data(), nFrames * sizePerSDLFrame);
 }
 
 static ma_result ma_device_init__sdl(ma_device* pDevice, const ma_device_config* pConfig, ma_device_descriptor* pDescriptorPlayback, ma_device_descriptor* pDescriptorCapture)
@@ -203,6 +221,15 @@ static ma_result ma_device_init__sdl(ma_device* pDevice, const ma_device_config*
          }
          deviceFormat = ma_format_f32;
          break;
+   }
+
+   // u8/s16 device: miniaudio renders f32, converted with dither in ma_audio_callback_playback__sdl (miniaudio's own conversion
+   // does not dither). s32 and f32 devices do not need it
+   pDeviceEx->ditherFormat = ma_format_unknown;
+   if (deviceFormat == ma_format_u8 || deviceFormat == ma_format_s16)
+   {
+      pDeviceEx->ditherFormat = deviceFormat;
+      deviceFormat = ma_format_f32;
    }
 
    // Update miniaudio descriptor with actual device settings
@@ -340,7 +367,9 @@ AudioPlayer::AudioPlayer(const string& backglassDevice, const string& playfieldD
       deviceConfig.playback.pDeviceID = &deviceInfo.dev.id;
       deviceConfig.playback.format = ma_format_f32;
       deviceConfig.noPreSilencedOutputBuffer = MA_TRUE; // We'll always be outputting to every frame in the callback so there's no need for a pre-silenced buffer.
-      deviceConfig.noClip = MA_TRUE; // The engine will do clipping itself.
+      // Clip the f32 mix to +-1 (the engine does not): a f32 device would get the overshoots (summed sources, PinMAME's
+      // unclipped float output) as is. The conversion to an integer device format clamps anyway
+      deviceConfig.noClip = MA_FALSE;
       ma_result result = ma_device_init(m_maContext.get(), &deviceConfig, reinterpret_cast<ma_device*>(device.get()));
 
       if (result == MA_SUCCESS)
@@ -430,6 +459,62 @@ unsigned int AudioPlayer::GetStreamOutputSampleRate() const
    return m_backglassEngine ? ma_engine_get_sample_rate(m_backglassEngine.get()) : 0;
 }
 
+AudioPlayer::OutputInfo AudioPlayer::GetOutputInfo(SoundOutTypes out) const
+{
+   OutputInfo info;
+   const int sdlDevice = out == SoundOutTypes::SNDOUT_TABLE ? m_playfieldAudioDevice : out == SoundOutTypes::SNDOUT_HAPTIC ? m_hapticAudioDevice : m_backglassAudioDevice;
+   if (const char* name = SDL_GetAudioDeviceName(sdlDevice); name)
+      info.deviceName = name;
+   const ma_device_ex* const device = out == SoundOutTypes::SNDOUT_TABLE ? m_playfieldDevice.get() : out == SoundOutTypes::SNDOUT_HAPTIC ? m_hapticDevice.get() : m_backglassDevice.get();
+   if (device == nullptr || GetEngine(out) == nullptr)
+      return info;
+   info.opened = true;
+   info.sampleRate = device->device.playback.internalSampleRate;
+   info.channels = device->device.playback.internalChannels;
+   info.periodFrames = device->device.playback.internalPeriodSizeInFrames;
+   // the device's format (miniaudio renders f32 for a dithered one, see ma_device_init__sdl)
+   switch (device->ditherFormat != ma_format_unknown ? device->ditherFormat : device->device.playback.internalFormat)
+   {
+   case ma_format_u8:  info.sampleFormat = device->ditherFormat != ma_format_unknown ? "U8 (dithered)"s : "U8"s;  break;
+   case ma_format_s16: info.sampleFormat = device->ditherFormat != ma_format_unknown ? "S16 (dithered)"s : "S16"s; break;
+   case ma_format_s24: info.sampleFormat = "S24"s; break;
+   case ma_format_s32: info.sampleFormat = "S32"s; break;
+   case ma_format_f32: info.sampleFormat = "F32"s; break;
+   default: info.sampleFormat = "?"s; break;
+   }
+   if (const SpatialAudioMixer* const mixer = GetSpatialMixer(out); mixer)
+   {
+      info.spatial = true;
+      info.spatialReady = mixer->IsBinauralReady();
+   }
+   return info;
+}
+
+bool AudioPlayer::IsSameDevice(SoundOutTypes a, SoundOutTypes b) const
+{
+   const auto deviceOf = [this](SoundOutTypes out)
+   { return out == SoundOutTypes::SNDOUT_TABLE ? m_playfieldAudioDevice : out == SoundOutTypes::SNDOUT_HAPTIC ? m_hapticAudioDevice : m_backglassAudioDevice; };
+   return deviceOf(a) == deviceOf(b);
+}
+
+string AudioPlayer::GetDriverName()
+{
+   const char* const driver = SDL_GetCurrentAudioDriver();
+   return driver ? string(driver) : "none"s;
+}
+
+unsigned int AudioPlayer::GetSoundSampleRate(const Sound* const sound) const
+{
+   ma_decoder decoder;
+   ma_decoder_config decoderConfig = ma_decoder_config_init(ma_format_unknown, 0, 0);
+   AddOpusDecoder(decoderConfig);
+   if (ma_decoder_init_memory(sound->GetFileRaw(), sound->GetFileSize(), &decoderConfig, &decoder) != MA_SUCCESS)
+      return 0;
+   const unsigned int sampleRate = decoder.outputSampleRate;
+   ma_decoder_uninit(&decoder);
+   return sampleRate;
+}
+
 void AudioPlayer::ReleaseFinishedStreams()
 {
    // Streams closed after their end of stream are kept until played out.
@@ -486,7 +571,7 @@ void AudioPlayer::CloseAudioStream(const AudioStreamID& stream, bool afterEndOfS
 
 bool AudioPlayer::PlayMusic(const std::filesystem::path& filename)
 {
-   m_music = std::unique_ptr<SoundPlayer>(SoundPlayer::Create(this, filename));
+   m_music = std::unique_ptr<SoundPlayer>(SoundPlayer::Create(this, filename, true)); // Script music: fires MusicDone
    if (m_music)
    {
       m_music->SetVolume(m_musicVolume);
@@ -619,30 +704,32 @@ void AudioPlayer::PlaySoundInternal(Sound* sound, float volume, const float rand
    vector<std::unique_ptr<SoundPlayer>>& players = m_soundPlayers[sound];
    const SoundOutTypes target = sound->GetOutputTarget();
 
-   // Drop players created for a former output target (changed in the sound editor), keeping the haptic mirror of playfield sounds
+   // Drop players created for a former output target (changed in the sound editor) or bound to a
+   // previous version of the file data (re-encoded/re-imported since the player was created: its
+   // decoder references the Sound's buffer in place, which the replacement freed), while keeping
+   // the haptic mirror of playfield sounds
    std::erase_if(players,
-      [target](const auto& soundPlayer)
+      [sound, target](const auto& soundPlayer)
       {
          const SoundOutTypes playerTarget = soundPlayer->GetOutputTarget();
-         return playerTarget != target && !(target == SoundOutTypes::SNDOUT_TABLE && playerTarget == SoundOutTypes::SNDOUT_HAPTIC);
+         return soundPlayer->GetDataVersion() != sound->GetDataVersion()
+            || (playerTarget != target && !(target == SoundOutTypes::SNDOUT_TABLE && playerTarget == SoundOutTypes::SNDOUT_HAPTIC));
       });
 
-   // Until 10.8, implementation would:
-   // - for some reason, 'usesame' would only be processed for wav file:
-   //   - if 'usesame' is true, search for the first player for the given sound and reuse it if any (even is it is playing), create a new one otherwise
-   //   - if 'usesame' is false, always create a new player for the given sound
-   // - if restart is false and selected sound player was already playing, settings would be applied without restarting the sound
-   // - if restart is true, all playing sounds would be stopped and a new one would be started
-
-   if (restart)
-      for (const auto& soundPlayer : players)
-         soundPlayer->Stop();
+   // Sounds can overlap themselves: simultaneous playbacks use distinct players, unless 'usesame' requests reusing one.
+   // Infinite loops are single-voice for every format, as overlapping copies would never end.
+   // 'restart' only applies to a reused player: if true it is played again from the start, if false its settings are applied without restarting it.
+   const bool reusePlayer = useSame || loopcount < 0;
 
    const auto acquirePlayer = [&](const SoundOutTypes playerTarget) -> SoundPlayer*
    {
       for (const auto& soundPlayer : players)
-         if (soundPlayer->GetOutputTarget() == playerTarget && (useSame || restart || !soundPlayer->IsPlaying()))
+         if (soundPlayer->GetOutputTarget() == playerTarget && (reusePlayer || soundPlayer->IsAvailableForReuse()))
+         {
+            if (reusePlayer && restart)
+               soundPlayer->Stop();
             return soundPlayer.get();
+         }
       SoundPlayer* player = SoundPlayer::Create(this, sound, playerTarget);
       if (player == nullptr)
          return nullptr;
@@ -669,10 +756,41 @@ void AudioPlayer::StopSound(Sound* sound)
       player->Stop();
 }
 
+void AudioPlayer::ReleaseSound(const Sound* sound)
+{
+   m_soundPlayers.erase(const_cast<Sound*>(sound)); // Player destructors stop the sound and wait for the audio thread
+}
+
+void AudioPlayer::ReleaseAllSounds() { m_soundPlayers.clear(); }
+
 bool AudioPlayer::IsSoundPlaying(const Sound* sound) const
 {
    const auto it = m_soundPlayers.find(const_cast<Sound*>(sound));
    return it != m_soundPlayers.end() && std::ranges::any_of(it->second, [](const auto& player) { return player->IsPlaying(); });
+}
+
+size_t AudioPlayer::GetSoundPlayerCount(const Sound* sound, const SoundOutTypes target) const
+{
+   const auto it = m_soundPlayers.find(const_cast<Sound*>(sound));
+   if (it == m_soundPlayers.end())
+      return 0;
+   size_t count = 0;
+   for (const auto& player : it->second)
+      if (player->GetOutputTarget() == target)
+         ++count;
+   return count;
+}
+
+size_t AudioPlayer::GetPlayingSoundPlayerCount(const Sound* sound, const SoundOutTypes target) const
+{
+   const auto it = m_soundPlayers.find(const_cast<Sound*>(sound));
+   if (it == m_soundPlayers.end())
+      return 0;
+   size_t count = 0;
+   for (const auto& player : it->second)
+      if (player->GetOutputTarget() == target && player->IsPlaying())
+         ++count;
+   return count;
 }
 
 SoundSpec AudioPlayer::GetSoundInformations(const Sound* const sound) const
@@ -685,6 +803,7 @@ SoundSpec AudioPlayer::GetSoundInformations(const Sound* const sound) const
       return specs;
    specs.nChannels = decoder.outputChannels;
    specs.sampleFrequency = decoder.outputSampleRate;
+   specs.isOpus = IsOpusBackend(decoder);
 
    ma_engine* const engine = GetEngine(sound->GetOutputTarget()) ? GetEngine(sound->GetOutputTarget()) : (m_backglassEngine ? m_backglassEngine.get() : m_playfieldEngine.get());
    if (engine == nullptr)

@@ -174,6 +174,15 @@ public:
    const std::filesystem::path& GetFilePath() const { return m_ppb->m_path; }
    bool SaveFile(const std::filesystem::path &filename) const { return m_ppb->WriteToFile(filename); }
 
+   // Replaces the stored file blob (e.g. re-encoded to another format), keeping the cached bitmap: after a lossy re-encode, it
+   // shows the previous decode until the table is reloaded
+   void SetFromFileData(const std::filesystem::path &filename, vector<uint8_t> filedata)
+   {
+      m_ppb->m_path = filename;
+      m_ppb->m_buffer = std::move(filedata);
+      m_isContentHashDirty = true;
+   }
+
    uint64_t GetContentHash() const; // Hash (XXH3) of the image file data, computed when first needed
    // Same image file data, exactly: file sizes, then hashes (computing them if needed) and, when both match, the whole file data
    // byte by byte. Matches are rare, so the full comparison mostly runs on actual duplicates
@@ -635,7 +644,7 @@ inline void copy_rgb_rgba(float* const __restrict dst, const float* const __rest
 #ifdef ENABLE_SSE_OPTIMIZATIONS
 // Expands an RGB half pixel to 4 float lanes (lane 3 is 0), exactly as half2float, including denormals, Inf and NaN.
 // Reads only the 6 bytes of the pixel, so it is safe on the last pixel of a buffer
-#if (defined(_M_ARM64) || defined(__aarch64__)) && !(defined(__RPI__) || defined(__RK3588__)) // The ARM64 part of math.h's hardware half2float condition
+#if defined(HALF_FLOAT_NATIVE) && (defined(_M_ARM64) || defined(__aarch64__))
 // ARM64: one native conversion of 4 halves (base ARMv8.0; __m128 is float32x4_t through sse2neon), the conversion half2float uses
 #define HALF_SIMD_NATIVE_ARM64
 inline __m128 half3_to_float4(const uint16_t* __restrict const s)

@@ -8,6 +8,8 @@
 #include "imguizmo/ImGuizmo.h"
 #include "imgui_markdown/imgui_markdown.h"
 #include "editor/AreaLayout.h"
+#include "editor/AuditDialog.h"
+#include "editor/PhysicsProfileWizard.h"
 #include "editor/EditorAreaView.h"
 #include "editor/parts/EditorUIPart.h"
 #include "editor/Selection.h"
@@ -18,11 +20,15 @@
 #include "editor/RendererInspectionModal.h"
 #include "editor/ScriptPanel.h"
 #include "editor/ViewportPane.h"
+#include "editor/VPZFolderWatcher.h"
+#include "editor/ops/CircleWallOp.h"
+#include "editor/ops/CurveEditOp.h"
 #include "editor/ops/LayerSpaceChangeOp.h"
 #include "editor/ops/ReferenceImageOp.h"
 #include "math/matrix.h"
 #include "parts/PartGroup.h"
 #include "renderer/Renderer.h"
+#include "renderer/XRHMDMonitor.h"
 #include "unordered_dense.h"
 #include "ui/VPXFileFeedback.h"
 
@@ -59,6 +65,8 @@ class EditorUI final
 {
    // The editor's UI is split between sub components which, for the time being, access
    // the shared editor state directly (to be refined as domain objects are extracted)
+   friend class AuditDialog;
+   friend class PhysicsProfileWizard;
    friend class EditorChrome;
    friend class OutlinerPanel;
    friend class PropertiesPanel;
@@ -70,8 +78,11 @@ class EditorUI final
    friend class ScriptPane;
    friend class BlueprintPane;
    friend class ViewportPane;
+   friend class VPZFolderWatcher;
    friend class ViewportSidebar;
    friend class SetOriginOp;
+   friend class CurveEditOp;
+   friend class CircleWallOp;
    friend class LayerSpaceChangeOp;
    friend class ReferenceImageOp;
 
@@ -82,6 +93,7 @@ public:
    void Open();
    bool IsOpened() const { return m_isOpened; }
    bool WasOpened() const { return m_wasOpened; } // Opened at least once during the player's lifetime
+   void PrepareScene(); // Sets the parts' display state for the view being recorded (its pane's view mode decides the visibility applied)
    void Render3D();
    void RenderUI();
    void Close();
@@ -91,6 +103,15 @@ public:
 
    // Start playing a shallow copy of the edited table (edition is suspended, restored when the play session ends)
    void PlayTest();
+   // Same as PlayTest, using the cabinet view setup
+   void PlayTestCabinet();
+   // Same as PlayTest, with the editor opened on the running copy (tweak mode)
+   void TweakTest();
+   // Same as PlayTest but in a VR session: the player is restarted as VR can not be toggled on a running
+   // render device (edition is suspended and restored through the session restart)
+   void PlayTestVR();
+   // Whether an OpenXR runtime and VR headset are available for a VR play test (probed in the background by the HMD monitor)
+   bool IsVRHeadsetAvailable();
 
    bool IsPreview() const
    {
@@ -104,6 +125,10 @@ public:
    }
 
    bool IsInspectMode() const { return m_table->m_liveBaseTable != nullptr; }
+
+   // Script engine error report during a play test: forwarded to the script pane
+   // (1-based line/column as reported by the script engine)
+   void OnScriptError(ScriptInterpreter::ErrorType type, int line, int column, const string &description, const vector<string> &stackDump);
    bool IsFlyMode() const
    {
       const ViewportPane *const vp = GetTargetViewport();
@@ -111,6 +136,8 @@ public:
    }
 
 private:
+   void PlayTest(bool tweakMode, bool cabinetMode = false);
+
    // UI Context
    LiveUI &m_liveUI;
    Player *m_player;
@@ -118,11 +145,19 @@ private:
    InputManager *m_pininput;
    std::unique_ptr<Renderer>& m_renderer;
 
+   // XR: the OpenXR headset probe runs on the HMD monitor's worker thread (instance creation may
+   // block for seconds while the runtime starts); the lease keeps it probing while this editor
+   // session is open, the published availability gating the VR play test action
+   std::unique_ptr<VPX::XR::HMDMonitor::Lease> m_vrMonitorLease;
+
    // Sub components (UI panels & modals)
    EditorChrome m_chrome;
+   AuditDialog m_auditDialog;
+   PhysicsProfileWizard m_physicsProfileWizard;
    RendererInspectionModal m_inspectionModal;
    PartLibraryPanel m_partLibrary;
    ScriptPanel m_scriptPanel;
+   VPZFolderWatcher m_packWatcher;
 
    Selection m_selection;
 
@@ -145,6 +180,7 @@ private:
    void InvertSelection(); // Edit > Invert Selection (Ctrl+I)
    void TogglePartSelection(const std::shared_ptr<EditorUIPart> &part);
    void SelectPartsInGroup(const PartGroup *group);
+   void DeselectPartsInGroup(const PartGroup *group); // Remove the group's content (recursive) from the multi selection
    // Move all selected parts/groups to the given group (nullptr = root, part groups only), re-expressing
    // their transforms when the target's reference space differs (see LayerSpaceChangeOp::RequestMove).
    // Returns false when the move waits for the user's confirmation of lossy space conversions.
@@ -164,8 +200,6 @@ private:
       return part == nullptr || part->GetEditable()->m_desktopBackdrop == backdropView;
    }
    bool IsEditablePickable(const IEditable *editable, bool backdropDomain) const; // Pickable in the given domain (3D scene / backdrop) and passing the selection filters
-   static PartGroupData::SpaceReference GetPartSpace(
-      const IEditable *editable); // Reference space a part lives in (its own for groups, its parent group's otherwise, playfield for ungrouped parts)
    std::optional<PartGroupData::SpaceReference> GetSelectionSpace() const; // Reference space shared by all the selected parts (none when empty, backdrop or mixed)
    void SelectAllParts();
    Vertex2D GetMultiSelCenter() const; // Center of the current selection (bounding box center of the part centers, or of the selected points in drag point edit mode)
@@ -198,7 +232,7 @@ private:
    // switches the mode between the drag point curve and the center point before exiting.
    std::shared_ptr<EditorUIPart> m_pointEditPart; // Part whose DragPointCurve is being edited (nullptr when not in point edit mode)
    bool m_pointEditCenter = false; // Edit the part's center point instead of its drag point curve
-   bool m_centerSelected = false; // Whether the part's center point is selected in center edit mode
+   bool m_centerSelected = false;  // Whether the part's center point is selected in center edit mode
    vector<DragPoint *> m_pointSel; // Selected drag points of the edited part's curve
    // Drag point transform gesture: SetSelectionTransform replays the absolute target transform on
    // the points' gesture-start positions (applying its delta to the current positions would stack
@@ -211,9 +245,9 @@ private:
    Selection m_savedSelection; // Selection state saved on mode entry, restored on exit
    vector<std::shared_ptr<EditorUIPart>> m_savedMultiSel;
    bool m_pointDragPending = false; // Left button is down on a selected point (drag not started yet)
-   bool m_pointDragActive = false; // Left button drag is moving the selected points
-   float m_pointDragZ = 0.f; // Table Z coordinate of the plane in which points are dragged
-   Vertex2D m_pointDragPos; // Last drag position in table coordinates
+   bool m_pointDragActive = false;  // Left button drag is moving the selected points
+   float m_pointDragZ = 0.f; // Z coordinate of the plane in which points are dragged, in the edited part's reference space
+   Vertex2D m_pointDragPos;  // Last drag position in the edited part's coordinates
    bool CanEnterPointEdit() const;
    void EnterPointEditMode();
    void ExitPointEditMode(bool restoreSelection);
@@ -233,6 +267,7 @@ private:
    ankerl::unordered_dense::map<const IEditable *, std::shared_ptr<EditorUIPart>> m_editableMap;
    void UpdateEditableList();
    void RestorePartsVisibility() const; // Revert the editor visibility overrides of the table parts (reapplied on next render)
+   void SyncPartsVisibility() const;    // Take the table parts' visibility values as the authored ones (after an undo/redo step)
 
    // Undo support
    void PushUndo(IEditable *part, unsigned int editId, const string &label = {});
@@ -250,7 +285,7 @@ private:
    static string CountLabel(const char *verb, size_t count, const string &name);
 
    // Adjust Last Operation (Blender's redo panel, F9): the parameters of the last move / rotate / scale / duplicate / paste / add part,
-   // editable as long as nothing else happened (no new undo step, same selection). Adjusting re-evaluates the operation from the state it
+   // or point edit operation (CurveEditOp), editable as long as nothing else happened (no new undo step, same selection or point selection). Adjusting re-evaluates the operation from the state it
    // started from, the undo record (which holds the state before the operation) is unchanged: one Ctrl+Z still reverts all.
    struct LastOperation
    {
@@ -262,7 +297,9 @@ private:
          Duplicate,
          Move,
          Rotate,
-         Scale
+         Scale,
+         CurveEdit, // Drag point curve operation of the point edit mode (see CurveEditOp)
+         CircleWall // Add a round wall (see CircleWallOp)
       };
       Type type = Type::None;
       uint64_t undoId = 0; // PinUndo::TopRecordId() after the operation
@@ -277,6 +314,13 @@ private:
       bool localSpace = false; // Scale: the op's axes were the start transform's basis
       float angle = 0.f; // Degrees
       float factor = 1.f;
+      // Curve edit: the tool (it holds its parameters), the edited part, its curve points before the operation, the indices of the selected
+      // points the tool applied to, and the point selection it produced
+      CurveEditOp::Tool *tool = nullptr;
+      std::shared_ptr<EditorUIPart> pointPart;
+      vector<CurveEditOp::PointState> startPoints;
+      vector<int> startSel;
+      vector<DragPoint *> pointSel;
       bool expanded = true;
    } m_lastOp;
    bool m_adjustPopupOpen = false; // F9
@@ -292,6 +336,7 @@ private:
 
    // Add/Remove parts
    void DeleteSelection();
+   void DeleteParts(const vector<IEditable *> &parts); // Delete the given parts (the selection may hold parts it does not cover)
    bool CanDuplicate() const;
    void DuplicateSelection(); // Duplicate the selected parts at their position and grab them (Shift+D)
    ItemTypeEnum m_addPartType = eItemInvalid; // Part type pending placement (eItemInvalid when not in add part mode)
@@ -306,17 +351,18 @@ private:
       const char *name;
       std::shared_ptr<Sampler> icon;
       std::function<void()> action; // When set, invoked on pick instead of arming add part mode (e.g. dialogs)
+      bool newGroup = false; // Starts a separated group in the picker list
    };
    vector<AddPartButton> m_addPartButtons; // Lazily initialized part type picker buttons (shared by the viewport panes)
    void EnsureAddPartButtons();
-   void RenderAddPartPicker(); // Part type grid of the 'Add Part' picker popup (rendered inside the popup, in the host pane's window scope)
-   // Part type icons (the same as the win32 toolbar, src/assets/editor/*.png), lazily loaded and shared
+   void RenderAddPartPicker(); // Part type list of the 'Add Part' picker popup (rendered inside the popup, in the host pane's window scope)
+   // Part type icons (src/assets/editor/*.png, vector sources in tools/editor-icons), lazily loaded and shared
    // by the part picker, the outliner and the property pane. eItemInvalid maps to the reference image icon.
    std::shared_ptr<Sampler> PartTypeIcon(ItemTypeEnum type); // Icon of a part type, null when it has none
    std::shared_ptr<Sampler> PartIcon(const IEditable *editable); // Icon of a part: its type icon, the reference image icon
    ankerl::unordered_dense::map<int, std::shared_ptr<Sampler>> m_partTypeIcons; // The lazily loaded icons, keyed by ItemTypeEnum
    void CreatePart(ItemTypeEnum type, const Vertex2D &pos);
-   PartGroup *CreatePartGroup(); // Create a new root-level part group (outliner / layer dialog 'New Group')
+   PartGroup *CreatePartGroup(PartGroup *parent = nullptr); // Create a new part group (outliner / layer dialog 'New Group'); root level when no parent is given
    void CreateCollection(bool fromSelection); // Create a collection, optionally populated with the selected parts
    PartGroup *GetPartGroupForNewPart();
    vector<PartGroup *> m_partGroupUseHistory; // Recently used insertion target part groups, most recent first
@@ -355,13 +401,6 @@ private:
 
    // Asynchronous file operations: table loading and saving run on a worker thread while a modal progress
    // feedback blocks all user interaction. The result is applied on the main thread in RenderUI.
-   struct FileOpFeedback final : public VPXFileFeedback
-   {
-      std::atomic<unsigned int> progress { 0 };
-      std::atomic<unsigned int> length { 0 };
-      void SetProgress(const unsigned int value) override { progress = value; }
-      void SetLength(const unsigned int value) override { length = value; }
-   };
    struct AsyncFileOp
    {
       enum class Type
@@ -372,18 +411,16 @@ private:
       };
       ~AsyncFileOp();
       Type type = Type::Load;
-      std::filesystem::path filename; // File being loaded or saved
+      std::filesystem::path filename; // File being loaded or saved (a separator ends a folder pack, see PinTable::WriteTableFile)
       string displayPath; // Path displayed in the progress modal
-      FileOpFeedback feedback;
+      AtomicVPXFileFeedback feedback;
       HRESULT result = E_FAIL; // Written by the worker thread before flagging the operation as completed
+      std::filesystem::path savedPath; // Save ops: file written (set by the worker thread, like result)
       std::atomic<bool> completed { false };
       std::thread worker;
       PinTable *table = nullptr; // Loaded table (load ops only): reference adopted by the player on success, released on failure
       PinTable *saveTable = nullptr; // Table written by a save op (the startup table when saving from an inspection session)
-      // 'Save As' restore data: filename and title to restore when the save fails
-      bool restoreOnFailure = false;
-      std::filesystem::path previousFilename;
-      string previousTitle;
+      bool saveAs = false; // 'Save As': its folder becomes the recent load folder once saved
    };
    // Inspection session: live copies edited from the 'Live' tabs, copied back to the startup table by 'Save'
    // (the startup table is the one written to disk; live values are otherwise discarded when the session ends)
@@ -422,7 +459,8 @@ private:
 
    // Clipboard (copy/paste of parts through the OS clipboard, and of drag point coordinates in point edit mode)
    void CopySelection();
-   void PasteSelection(const ImVec2 *pos); // Paste the clipboard at the given screen position (original coordinates when nullptr)
+   void PasteSelection(const ImVec2 *pos,
+      PartGroup *into = nullptr); // Paste the clipboard at the given screen position (original coordinates when nullptr), into the given group (selection group when nullptr)
 
    // Rendering
    enum class PhysicOverlay
@@ -459,6 +497,11 @@ private:
    // 3D editor
    bool GetSelectionTransform(Matrix3D &transform) const;
    bool GetSelectionBounds(FRect3D &bounds) const;
+   // Extend the playfield space bounds with the part's bounds, converted from its reference space
+   void ExtendBoundsWithPart(FRect3D &bounds, const std::shared_ptr<EditorUIPart> &part) const;
+   // Transform from a part's reference space to the playfield space, identical to the renderer's
+   // (see RenderView::SetSpaceReference): all the non playfield spaces share the default transform
+   Matrix3D PartSpaceTransform(const IEditable *editable) const;
    void SetSelectionTransform(const Matrix3D &transform, bool clearPosition = false, bool clearScale = false, bool clearRotation = false) const;
    // Decompose a transform into the position/scale/rotation components the parts' SetTransform uses
    static void ExtractTRS(Matrix3D transform, vec3 &pos, vec3 &scale, vec3 &rot);
@@ -559,6 +602,10 @@ private:
    bool ConsumedAreaEscape();
    bool ShouldRaiseAreaWindows() const;
    void Report(const string &message); // Posts a transient message (status bar report; toast while the bar is hidden)
+   // Notifications pushed when an action does not apply (fully or partially) because of UI locked parts:
+   // the lock is not visible in the viewport, so a silent skip would look like the action did nothing
+   void NotifyLockedPart(const IEditable *part);
+   void NotifyLockedParts(int lockedCount);
    string m_report; // Last operation report of the status bar (fades out a few seconds after m_reportTime)
    double m_reportTime = -1000.0;
    void ShowAreaEditor(AreaType type); // Hosts the given editor type in an area leaf (splitting the focused one)
@@ -625,9 +672,10 @@ private:
    // viewport shortcuts — on their own camera definition (see ViewportPane::RenderUI):
    // the pane under the mouse, or the one holding an in-progress drag (captured pane)
    ViewportPane *m_hoverVp = nullptr; // Viewport pane whose image is hovered this frame
+   ViewportPane *m_lastHoverVp = nullptr; // Last hovered viewport pane: target of the viewport actions while none is hovered (e.g. View menu)
    ViewportPane *m_captureVp = nullptr; // Viewport pane holding an in-progress mouse interaction
    ViewportPane *HoveredViewportPane() const;
-   ViewportPane *GetTargetViewport() const; // Pane owning viewport actions: flying > dragged > hovered > first
+   ViewportPane *GetTargetViewport() const; // Pane owning viewport actions: flying > dragged > hovered > last hovered > first
 
    // Blueprint panes process their own 2D canvas interactions the same way (see
    // BlueprintPane::RenderUI): the pane under the mouse, or the one capturing a drag

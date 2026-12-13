@@ -19,8 +19,8 @@ connect the headset before starting a table.
 
 Use the runtime that comes with your headset: Meta Quest Link, Virtual Desktop or SteamVR. Make sure
 it is set as the active OpenXR runtime (for Quest Link: Meta Horizon Link app > Settings > General >
-OpenXR Runtime). Then, in VPX, set **VR > Enable VR** to *Enabled* (`PlayerVR.AskToTurnOn = 0`) and
-start a table.
+OpenXR Runtime). Then, in VPX, set the **VR** combo of the editor toolbar to *Enabled*
+(`PlayerVR.AskToTurnOn = 0`, default *Disabled*) and start a table.
 
 ### Linux
 
@@ -31,7 +31,7 @@ Use [WiVRn](https://github.com/WiVRn/WiVRn) to stream to a Meta Quest (or Pico) 
 2. Install the WiVRn app on the headset from the Meta Store. It must be the same version as the server.
 3. In the headset, open WiVRn and connect to your computer. While a headset is connected, WiVRn is
    the active OpenXR runtime, so VPX finds it automatically.
-4. In VPX, set **VR > Enable VR** to *Enabled* (`PlayerVR.AskToTurnOn = 0`) and start a table.
+4. In VPinballX.ini, set `AskToTurnOn = 0` in the `[PlayerVR]` section and start a table.
 
 WiVRn streams over WiFi. For a wired connection over USB, see the WiVRn documentation.
 
@@ -47,7 +47,7 @@ need macOS 14 or later and a USB-C cable.
    `adb install`), plug the headset into the Mac and accept **Allow USB debugging**.
 4. In OXRSys Home, select **USB** as the transport (see below).
 5. In the headset, launch OXRSys from **Library > Unknown Sources**.
-6. In VPX, set **VR > Enable VR** to *Enabled* (`PlayerVR.AskToTurnOn = 0`) and start a table.
+6. In VPinballX.ini, set `AskToTurnOn = 0` in the `[PlayerVR]` section and start a table.
 
 #### Making sure OXRSys uses USB
 
@@ -61,21 +61,41 @@ uses the cable:
 For the smoothest result, also set the refresh rate to 90 Hz and turn adaptive bitrate off with a
 20 Mbps bitrate in OXRSys Home.
 
+### User interface in VR
+
+The in-game UI ([F12]) is a panel fixed in space, operated by pointing a controller at it and clicking.
+While at least one controller points at an interactive UI panel, the controllers are reserved for pointing,
+clicking, and dragging on that UI; their Input Manager mappings are suspended. The mappings are used again
+when no controller points at the panel. Non-interactive overlays (performance, notifications, plumb) are
+rendered on the table glass.
+
+While an interactive UI panel is shown, the VR view-positioning actions adjust the panel instead of the table:
+
+- **Align VR view** places it upright in front of your head again and restores its default size.
+- **View move keys** nudge it relative to its own orientation: left/right along the panel, up/down vertically,
+  and front/back along its normal (front moves toward the viewer).
+- **Align VR view using controllers** continuously positions the panel from both controller grip positions while
+  the mode is enabled. The horizontal spacing of the controllers exactly defines the panel width, its height keeps
+  a 16:9 ratio, and the panel stays upright. Its bottom edge floats 5 cm above the average controller height and
+  30 cm away from you along the direction defined by the controller span. Disabling the mode freezes the last
+  position and size.
+
+The panel placement is not saved: hiding the UI or recentering it restores the default placement and size. Close
+the interactive UI to use the same controls for table positioning again. If controller positioning is still enabled
+when the UI closes, it resumes continuously positioning the table.
+
 
 ## Space references
 
-The scene is rendered in 4 nested space references (used by table parts and groups, see
+The scene is rendered in 2 nested space references (used by table parts and groups, see
 `PartGroupData::SpaceReference`):
 
 - **Room**: the real world room, unscaled, matching your physical space. Room space parts (e.g. a VR
   room environment model) must be modeled at real world scale.
-- **Cabinet feet**: the cabinet legs/body, scaled with the cabinet and stretched so the feet always
-  touch the room ground.
-- **Cabinet**: the cabinet body, uniformly scaled so its lockbar matches the target lockbar width,
-  and positioned so its lockbar lands at the target lockbar height.
-- **Playfield**: the simulation space. It follows the cabinet and applies the playfield slope. This
-  is the only space that supports physics; everything on it (balls, flippers, ...) is simulated in
-  table coordinates.
+- **Playfield**: the simulation space: the whole anchored assembly (cabinet included), uniformly
+  scaled so its lockbar matches the target lockbar width, positioned so its lockbar lands at the
+  target lockbar height, and inclined by the playfield slope. This is the only space that supports
+  physics; everything on it (balls, flippers, ...) is simulated in table coordinates.
 
 ![Space References](img/Space-references.svg)
 
@@ -126,6 +146,8 @@ These are saved per table, never globally.
 
 ### Adjusting while playing
 
+When no interactive UI panel is shown, the positioning controls adjust the table and room:
+
 - **View move keys** (numpad 8/2 for up/down by default, plus bindable front/back/left/right): nudge
   the room offset. Use them to fix small tracking drifts without leaving the table.
 - **Align VR view** (numpad 5): recenters the room on your current head pose — resets room offset
@@ -146,9 +168,7 @@ These are saved per table, never globally.
 ### Other setup settings
 
 - `PlayerVR.SeatedTilt` — tilts the whole cabinet toward the player for seated or reclined play
-  (view only; physics are unchanged). Setting it non zero disables "Lock Feet to Ground".
-- `PlayerVR.LockFeetToGround` — stretches the cabinet feet so they always touch the ground. Disable
-  it for setups where the cabinet should not reach the floor (e.g. a mini cabinet on a desk).
+  (view only; physics are unchanged).
 
 ### Settings reference
 
@@ -163,7 +183,6 @@ These are saved per table, never globally.
 | `PlayerVR.TableOffsetY`        | Table   | Playfield end to lockbar distance correction (cm)    |
 | `PlayerVR.TableOffsetZ`        | Table   | Glass height correction (cm)                         |
 | `PlayerVR.SeatedTilt`          | App     | Seated play cabinet tilt (deg)                       |
-| `PlayerVR.LockFeetToGround`    | App     | Stretch cabinet feet to the ground                   |
 | `PlayerVR.ControllerCabYOffset`| App     | Front/back offset for controller recenter (cm)       |
 | `PlayerVR.ControllerCabZOffset`| App     | Up/down offset for controller recenter (cm)          |
 | `PlayerVR.ControllerCabWidthOffset`| App | Offset added to the measured controller distance (cm)|
@@ -178,8 +197,11 @@ it, you need a VR streamer that supports colorkeyed passthrough (for example Vir
 To enable augmented reality:
 - enable colorkeyed passthrough mode in your VR streamer application,
 - define the keyed color to be full black (all channels at 0) with the lowest tolerance possible,
-- in VPX's ingame user interface, enable the augmented reality mode,
+- in VPX's in-game UI ('VR Settings'), enable 'Color Keyed Passthrough' (`PlayerVR.UsePassthroughColor`),
 - play with a table that does not cover the entire environment with a virtual room.
 
+On headsets with native passthrough (Meta Quest, `XR_FB_passthrough`), the same setting uses the native
+passthrough instead; no streamer color key is needed.
 
-<sub><sup>[Information applicable to version 10.8.1 Beta]</sup></sub>
+
+<sub><sup>[Information applicable to version 10.9.0 Beta]</sup></sub>

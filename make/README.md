@@ -4,7 +4,7 @@
 
 For a pre-compiled download of all external/third-party dependencies:
 
-Download `VPinballX-10.8.1-(revision)-(SHA1)-dev-third-party-windows-(x86/x64)-(Debug/Release).zip` from [Actions](https://github.com/vpinball/vpinball/actions) of a `vpinball` run,
+Download `VPinballX-10.9.0-(revision)-(SHA1)-dev-third-party-windows-(x86/x64)-(Debug/Release).zip` from [Actions](https://github.com/vpinball/vpinball/actions) of a `vpinball` run,
 and extract the content to the `third-party` folder in the top directory, overwriting all existing files.
 
 Run the `create_vs_solution.bat` from this folder here and select the Visual Studio version that will be used. This will create `.sln`/`.proj` files in the `.build/vsproject` directory.
@@ -125,7 +125,7 @@ cmake --build build --config Release
 
 ```
 sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
-brew install autoconf automake libtool cmake bison curl
+brew install autoconf automake libtool cmake bison curl pkgconf
 export PATH="$(brew --prefix bison)/bin:$PATH"
 platforms/macos-arm64/external.sh
 cmake -DCMAKE_BUILD_TYPE=Release -B build
@@ -140,7 +140,7 @@ build/VPinballX_BGFX.app/Contents/MacOS/VPinballX_BGFX -play src/assets/exampleT
 
 ```
 sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
-brew install autoconf automake libtool cmake nasm bison curl
+brew install autoconf automake libtool cmake nasm bison curl pkgconf
 export PATH="$(brew --prefix bison)/bin:$PATH"
 platforms/macos-x64/external.sh
 cmake -DARCH=x64 -DCMAKE_BUILD_TYPE=Release -B build
@@ -155,7 +155,7 @@ build/VPinballX_BGFX.app/Contents/MacOS/VPinballX_BGFX -play src/assets/exampleT
 
 ```
 sudo apt-get update
-sudo apt install git build-essential pkg-config autoconf automake libtool cmake nasm bison curl python3 zlib1g-dev libdrm-dev libgbm-dev libglu1-mesa-dev libegl-dev libgl1-mesa-dev libwayland-dev libwayland-egl-backend-dev libudev-dev libx11-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libxrandr-dev libasound2-dev libpipewire-0.3-dev
+sudo apt install git build-essential pkg-config autoconf automake libtool cmake nasm bison curl python3 python3-jinja2 zlib1g-dev libdrm-dev libgbm-dev libglu1-mesa-dev libegl-dev libgl1-mesa-dev libwayland-dev libwayland-egl-backend-dev libudev-dev libx11-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libxrandr-dev libasound2-dev libpipewire-0.3-dev
 platforms/linux-x64/external.sh
 cmake -DCMAKE_BUILD_TYPE=Release -B build
 cmake --build build -- -j$(nproc)
@@ -169,7 +169,7 @@ build/VPinballX_BGFX -play src/assets/exampleTable.vpz
 
 ```
 sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
-brew install cmake bison curl
+brew install cmake bison curl pkgconf
 export PATH="$(brew --prefix bison)/bin:$PATH"
 platforms/ios-arm64/external.sh
 #platforms/ios-simulator-arm64/external.sh
@@ -185,10 +185,10 @@ open apps/ios/VPinball.xcodeproj
 <details>
 <summary>android-arm64-v8a (Mobile)</summary>
 
-> Minimum supported version: Android 13 (API level 33). Targets Android 16 (API level 36) and compiles against API level 37, so the `android-37` platform must be installed in the Android SDK.
+> Minimum supported version: Android 14 (API level 34). Targets Android 16 (API level 36) and compiles against API level 37, so the `android-37` platform must be installed in the Android SDK.
 
 ```
-brew install cmake bison curl
+brew install cmake bison curl pkgconf
 export PATH="$(brew --prefix bison)/bin:$PATH"
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 export ANDROID_HOME=$HOME/Library/Android/sdk
@@ -205,10 +205,10 @@ cd apps/android
 <details>
 <summary>android-arm64-v8a (Quest)</summary>
 
-> Same SDK requirements as the mobile build: minimum Android 13 (API level 33), targets API level 36, compiles against API level 37.
+> Same SDK requirements as the mobile build: minimum Android 14 (API level 34), targets API level 36, compiles against API level 37.
 
 ```
-brew install cmake bison curl
+brew install cmake bison curl pkgconf
 export PATH="$(brew --prefix bison)/bin:$PATH"
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 export ANDROID_HOME=$HOME/Library/Android/sdk
@@ -228,7 +228,7 @@ cd apps/android
 > Built with [Emscripten](https://emscripten.org/) 6.0.13 as 64-bit WebAssembly (Memory64), which needs Chrome 133 or Firefox 134 and later. The output is `vpinball.html` plus its `.js`, `.wasm` and `.data` files in the build folder.
 
 ```
-brew install cmake bison curl
+brew install cmake bison curl pkgconf
 export PATH="$(brew --prefix bison)/bin:$PATH"
 git clone https://github.com/emscripten-core/emsdk.git
 emsdk/emsdk install 6.0.13

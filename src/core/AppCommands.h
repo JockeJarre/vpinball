@@ -34,7 +34,7 @@ protected:
    CComObject<PinTable>* LoadTable();
 
    std::filesystem::path m_tableIniFileName;
-   const std::filesystem::path m_tableFilename;
+   std::filesystem::path m_tableFilename;
 };
 
 class ExportVBSCommand : public TableBasedCommand
@@ -59,6 +59,8 @@ public:
    explicit PlayTableCommand(const std::filesystem::path& tableFilename);
    ~PlayTableCommand() override = default;
    void Execute() override;
+
+   bool m_disablePauseMenu = false; // Legacy -Minimized: disables the debugger (escape always exits)
 };
 
 class AuditTableCommand : public TableBasedCommand
@@ -81,15 +83,10 @@ public:
 class Win32EditCommand : public TableBasedCommand
 {
 public:
-   Win32EditCommand();
    explicit Win32EditCommand(const std::filesystem::path& tableFilename);
    ~Win32EditCommand() override = default;
    void Execute() override;
    int GetExitCode() const override { return m_exitCode; }
-
-   // Legacy behavior, somewhat hacky/buggy as they rely on global options to get expected behavior
-   bool m_minimized = false; // Run the editor minimized, usually in conjunction with the global option to select table on start
-   bool m_disablePauseMenu = false; // Disable the pause menu in the editor, leading to escape key to exit
 
 private:
    int m_exitCode = 0;
@@ -99,9 +96,16 @@ private:
 class LiveEditCommand : public TableBasedCommand
 {
 public:
-   LiveEditCommand();
    explicit LiveEditCommand(const std::filesystem::path& tableFilename);
    ~LiveEditCommand() override = default;
+   void Execute() override;
+};
+
+class FrontendCommand : public AppCommand
+{
+public:
+   FrontendCommand() = default;
+   ~FrontendCommand() override = default;
    void Execute() override;
 };
 
@@ -109,13 +113,17 @@ class CaptureAttractCommand : public TableBasedCommand
 {
 public:
    CaptureAttractCommand(const std::filesystem::path& tableFilename, int nFrames, int framesPerSecond, bool cutToLoop);
+   explicit CaptureAttractCommand(const std::filesystem::path& specFilename);
    ~CaptureAttractCommand() override = default;
    void Execute() override;
+   int GetExitCode() const override { return m_exitCode; }
 
 private:
    int m_nFrames = 0; // Number of frames to capture for attract mode capture, 0 = disabled
    int m_framesPerSecond = 0;
    bool m_cutToLoop = true;
+   std::filesystem::path m_specFilename;
+   int m_exitCode = 0;
 };
 
 class ValidateTournamentCommand : public TableBasedCommand

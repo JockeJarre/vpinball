@@ -12,6 +12,7 @@
 #include "parts/Sound.h"
 #include "PropertiesPanel.h"
 #include "renderer/Texture.h"
+#include "ui/EditorClipboard.h"
 #include "ui/live/EditorUI.h"
 #include "ui/live/ImGuiHelpers.h"
 #include "ui/live/LiveUI.h"
@@ -363,6 +364,117 @@ void OutlinerPanel::LoadSetup(const nlohmann::json &j)
    SetSelectedOnly(j.value("sel_only", false));
 }
 
+void OutlinerPanel::RequestRename(const std::shared_ptr<EditorUIPart> &part)
+{
+   // Same rules as the property pane's name field: no rename on the inspected live table nor on a locked table, and only named parts
+   if (part == nullptr || m_editor.m_table->m_liveBaseTable != nullptr || m_editor.m_table->IsLocked())
+      return;
+   IEditable *const editable = part->GetEditable();
+   if (editable == nullptr || editable->GetIScriptable() == nullptr || editable->GetItemType() == eItemBall)
+      return;
+   if (editable->IsUILocked())
+   {
+      m_editor.NotifyLockedPart(editable);
+      return;
+   }
+   m_renamePart = part;
+   m_renameText = editable->GetName();
+   m_renameFocus = true;
+   m_revealPart = part; // Make sure the row is visible when the rename field appears
+}
+
+void OutlinerPanel::RenderPartContextMenu(const std::shared_ptr<EditorUIPart> &part)
+{
+   const MenuPopupPadding menuPad;
+   EditorUI &editor = m_editor;
+   // Menu rows are only the text line height, and the icon glyphs slightly overshoot it: give the
+   // rows the extra room the icon ink needs (the same spacing the menu bar gives its popups)
+   const ImVec4 iconInk = TextInkBounds(ICON_LC_SAVE);
+   ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, ImGui::GetStyle().ItemSpacing.y + ImMax(0.f, iconInk.w - iconInk.y - ImGui::GetFontSize()) + 2.f * editor.m_liveUI.GetDPI());
+   if (!ImGui::BeginPopupContextItem())
+   {
+      ImGui::PopStyleVar();
+      return;
+   }
+   IEditable *const editable = part->GetEditable();
+   // The menu applies to the clicked part, or to the whole selection when the part is selected
+   const bool inSelection = editor.IsPartSelected(part);
+   const TypeInfo *const info = FindTypeInfo(editable->GetItemType());
+   const bool isGroup = editable->GetItemType() == eItemPartGroup;
+   const string header = string(isGroup ? ICON_LC_FOLDER : ICON_LC_TAG) + ' ' + (info != nullptr ? info->name : "Part");
+   ImGui::MenuItem(header.c_str(), nullptr, false, false); // Blender-style type header
+   ImGui::Separator();
+   const bool canEdit = editor.m_table->m_liveBaseTable == nullptr && !editor.m_table->IsLocked();
+   // New, Paste and Delete change the editor part list the tree is iterating: they run after it
+   if (isGroup && ImGui::MenuItem(ICON_LC_PLUS " New", nullptr, false, canEdit))
+      m_deferredMenuAction = [&editor, group = static_cast<PartGroup *>(editable)] { editor.CreatePartGroup(group); };
+   if (ImGui::MenuItem(ICON_LC_COPY " Copy"))
+   {
+      vector<IEditable *> parts;
+      if (inSelection)
+         for (const auto &selected : editor.m_multiSel)
+            parts.push_back(selected->GetEditable());
+      else
+         parts.push_back(editable);
+      editor.RestorePartsVisibility(); // Copy the authored visibility, not the editor display state
+      VPX::EditorClipboard::CopyParts(parts);
+   }
+   if (ImGui::MenuItem(ICON_LC_CLIPBOARD_PASTE " Paste", nullptr, false, canEdit && VPX::EditorClipboard::HasParts()))
+      m_deferredMenuAction = [&editor, group = isGroup ? static_cast<PartGroup *>(editable) : editable->GetPartGroup()] { editor.PasteSelection(nullptr, group); };
+   ImGui::Separator();
+   if (ImGui::MenuItem(ICON_LC_TRASH_2 " Delete", nullptr, false, canEdit))
+   {
+      if (inSelection)
+         m_deferredMenuAction = [&editor] { editor.DeleteSelection(); };
+      else
+         m_deferredMenuAction = [&editor, editable] { editor.DeleteParts({ editable }); };
+   }
+   ImGui::Separator();
+   if (isGroup)
+   {
+      PartGroup *const group = static_cast<PartGroup *>(editable);
+      if (ImGui::MenuItem(ICON_LC_MOUSE_POINTER_2 " Select Objects"))
+         editor.SelectPartsInGroup(group);
+      if (ImGui::MenuItem(ICON_LC_X " Deselect Objects"))
+         editor.DeselectPartsInGroup(group);
+      ImGui::Separator();
+   }
+   if (ImGui::MenuItem(ICON_LC_MOUSE_POINTER_2 " Select"))
+      editor.SetSelection(Selection(part));
+   if (ImGui::MenuItem(ICON_LC_X " Deselect", nullptr, false, editor.IsPartSelected(part)))
+      editor.TogglePartSelection(part);
+   ImGui::EndPopup();
+   ImGui::PopStyleVar();
+}
+
+bool OutlinerPanel::RenderRenameInput(IEditable *editable)
+{
+   m_renameRendered = true;
+   if (m_renameFocus)
+   {
+      ImGui::SetKeyboardFocusHere();
+      m_renameFocus = false;
+   }
+   bool editing = true;
+   // Commit on Enter only: validating each keystroke would unique-ify the name being typed (see PropertyPane)
+   if (ImGui::InputText("##Rename", &m_renameText, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll))
+   {
+      if (m_renameText != editable->GetName())
+      {
+         m_editor.m_undo.BeginUndo();
+         m_editor.m_undo.MarkForUndo(editable);
+         m_editor.m_undo.EndUndo();
+         editable->SetName(m_renameText);
+      }
+      editing = false;
+   }
+   else if (ImGui::IsItemDeactivated())
+      editing = false; // Click outside, Escape, ... : cancel
+   if (!editing)
+      m_renamePart.reset();
+   return editing;
+}
+
 // '.' over the panel (routed by the viewport shortcut): frame the selection in the tree, the same
 // reveal the selection sync applies on selection change but on demand — an explicit request also
 // adopts the selection's display mode
@@ -381,8 +493,6 @@ void OutlinerPanel::FrameSelection()
 void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
 {
    EditorUI &editor = m_editor;
-   if (editor.m_table->IsLocked())
-      return;
 
    char name[32];
    snprintf(name, sizeof(name), "##Pane%d", leafId);
@@ -397,6 +507,10 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
    ImGui::Begin(name, nullptr, window_flags);
    ImGui::PushID(leafId);
    const ImGuiStyle &style = ImGui::GetStyle();
+
+   // F2 renames the active selection part in place (Blender)
+   if (ImGui::IsKeyPressed(ImGuiKey_F2, false) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::GetIO().WantTextInput)
+      RequestRename(editor.m_selection.GetPart());
 
    // Selection made elsewhere (viewport, property pane, search): a synced tree adopts the selection's display
    // mode and reveals it; an unsynced one only scrolls to a selection already listed in its current mode (the
@@ -416,7 +530,7 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
    // Width of the right aligned columns (filter button of the header, eye buttons of the tree): the tree's scrollbar space is always
    // reserved, so that they do not shift when the scrollbar appears
    const float columnWidth = ImGui::GetContentRegionAvail().x - style.ScrollbarSize;
-   const bool canReparent = editor.m_table->m_liveBaseTable == nullptr;
+   const bool canReparent = editor.m_table->m_liveBaseTable == nullptr && !editor.m_table->IsLocked();
 
    // Header, first row: editor type (Blender's editor type switcher), display mode (icon dropdown
    // in the editor-type style), sync to selection, the filter popover and the new-part-group action
@@ -441,7 +555,7 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
          EditorChrome::DrawChevron(drawList, ImVec2(itemMax.x - style.FramePadding.x - half, centerY), EditorChrome::ChevronDir::Down, half, EditorTheme::TextDim);
          ImGui::SetItemTooltip("%s", modeNames[m_displayMode]);
          ImGui::SetNextWindowPos(ImVec2(itemMin.x, itemMax.y), ImGuiCond_Always);
-         if (ImGui::BeginPopup("##OutlinerModePopup"))
+         if (const MenuPopupPadding menuPad; ImGui::BeginPopup("##OutlinerModePopup"))
          {
             for (int mode = 0; mode < 2; ++mode)
                if (ImGui::Selectable((modeIcons[mode] + " "s + modeNames[mode]).c_str(), m_displayMode == mode))
@@ -472,7 +586,7 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
          ImGui::PopStyleColor();
       ImGui::SetItemTooltip("Filters");
       ImGui::SetNextWindowPos(ImVec2(ImGui::GetItemRectMax().x, ImGui::GetItemRectMax().y), ImGuiCond_Always, ImVec2(1.f, 0.f));
-      if (ImGui::BeginPopup("##OutlinerFilterPopup"))
+      if (const MenuPopupPadding menuPad; ImGui::BeginPopup("##OutlinerFilterPopup"))
       {
          bool changed = false;
          if (ImGui::SmallButton("All"))
@@ -642,19 +756,24 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
    };
    // Part row: type icon, selectable with ctrl/shift multi selection (double click frames the part), drag source, drop target and eye toggle
    std::shared_ptr<EditorUIPart> rangeTarget; // Shift+click: applied once all the rows are known
-   const auto renderPartLeaf = [this, &editor, &partDragSource, &partDropTarget, &rangeTarget](
+   // Lookup set for the per row selected tests: a linear scan of the multi selection per row is quadratic on large selections
+   ankerl::unordered_dense::set<const EditorUIPart *> selectedParts;
+   selectedParts.reserve(editor.m_multiSel.size());
+   for (const auto &part : editor.m_multiSel)
+      selectedParts.insert(part.get());
+   const auto isPartSelected = [&selectedParts](const std::shared_ptr<EditorUIPart> &part) { return part != nullptr && selectedParts.contains(part.get()); };
+   const auto renderPartLeaf = [this, &editor, &partDragSource, &partDropTarget, &rangeTarget, &isPartSelected](
                                   const std::shared_ptr<EditorUIPart> &edit, int &itemCounter, const std::shared_ptr<EditorUIPart> &revealPart, float eyeX, float indentX)
    {
       IEditable *const editable = edit->GetEditable();
       m_listedParts.push_back(edit);
-      const bool inactiveSel = editor.IsPartSelected(edit) && edit != editor.m_selection.GetPart();
-      PushRowColors(editor.IsPartSelected(edit), inactiveSel);
-      const bool clicked
-         = ImGui::Selectable(("##Outliner"s + std::to_string(itemCounter++)).c_str(), editor.IsPartSelected(edit), ImGuiSelectableFlags_AllowOverlap | ImGuiSelectableFlags_AllowDoubleClick);
+      const bool rowSelected = isPartSelected(edit);
+      const bool inactiveSel = rowSelected && edit != editor.m_selection.GetPart();
+      PushRowColors(rowSelected, inactiveSel);
+      const bool clicked = ImGui::Selectable(("##Outliner"s + std::to_string(itemCounter++)).c_str(), rowSelected, ImGuiSelectableFlags_AllowOverlap | ImGuiSelectableFlags_AllowDoubleClick);
       ImGui::PopStyleColor(3);
       {
          // The highlight spans the whole row: the part left of the selectable (the tree indentation) gets the same color
-         const bool rowSelected = editor.IsPartSelected(edit);
          const bool rowHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
          if (rowSelected || rowHovered)
          {
@@ -680,10 +799,20 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
          const float nameX = textPos.x + iconSide + 6.f;
          const float eyeScreenX = ImGui::GetWindowPos().x - ImGui::GetScrollX() + eyeX; // Where the eye button is placed by SameLine(eyeX)
          const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
-         const string shown = EllipsizeToWidth(editable->GetName(), eyeScreenX - ImGui::GetStyle().ItemSpacing.x - nameX);
-         drawList->AddText(ImVec2(nameX, textPos.y), editable->IsUIVisible(false) ? EditorTheme::Text : (hovered ? EditorTheme::TextDim : EditorTheme::TextFaint), shown.c_str());
-         if (hovered && shown != editable->GetName() && ImGui::GetDragDropPayload() == nullptr)
-            ImGui::SetTooltip("%s", editable->GetName().c_str()); // Full name of an ellipsized row
+         if (m_renamePart.lock() == edit)
+         {
+            // In place rename: the name field is laid over the row where the name is drawn
+            ImGui::SetCursorScreenPos(ImVec2(nameX - ImGui::GetStyle().FramePadding.x, textPos.y));
+            ImGui::SetNextItemWidth(ImMax(40.f, eyeScreenX - ImGui::GetStyle().ItemSpacing.x - nameX));
+            RenderRenameInput(editable);
+         }
+         else
+         {
+            const string shown = EllipsizeToWidth(editable->GetName(), eyeScreenX - ImGui::GetStyle().ItemSpacing.x - nameX);
+            drawList->AddText(ImVec2(nameX, textPos.y), editable->IsUIVisible(false) ? EditorTheme::Text : (hovered ? EditorTheme::TextDim : EditorTheme::TextFaint), shown.c_str());
+            if (hovered && shown != editable->GetName() && ImGui::GetDragDropPayload() == nullptr)
+               ImGui::SetTooltip("%s", editable->GetName().c_str()); // Full name of an ellipsized row
+         }
       }
       if (clicked)
       {
@@ -700,15 +829,15 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
             editor.SetSelection(Selection(edit));
             m_anchor = edit;
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-               if (ViewportPane *const vp = editor.GetTargetViewport(); vp != nullptr)
-                  vp->FrameSelection(); // Blender's View Selected
+               RequestRename(edit); // Blender renames in place on a name double click
          }
       }
       partDragSource(edit);
       partDropTarget(editable->GetPartGroup(), false); // Dropping on a part moves to its group (same as the Win32 layer dialog)
+      RenderPartContextMenu(edit);
       if (edit == revealPart && !ImGui::IsItemVisible())
          ImGui::SetScrollHereY();
-      if (editor.m_table->m_liveBaseTable == nullptr)
+      if (editor.m_table->m_liveBaseTable == nullptr && !editor.m_table->IsLocked()) // Not on a locked table: toggling marks it dirty
       {
          ImGui::SameLine(eyeX);
          const char *const eyeIcon = editable->IsUIVisible(false) ? ICON_LC_EYE : ICON_LC_EYE_OFF;
@@ -835,12 +964,13 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
                   if ((revealPart && revealPart->GetEditable()->IsChild(group)) || (openMatches && m_visibleGroups.contains(group)))
                      ImGui::SetNextItemOpen(true);
                   const bool isNewPartTarget = (group == newPartTarget);
-                  const bool inactiveSel = editor.IsPartSelected(edit) && edit != editor.m_selection.GetPart();
-                  PushRowColors(editor.IsPartSelected(edit), inactiveSel);
-                  // Folder icon and count are outside the ID (after ###) so that the node keeps its open state when they change
+                  const bool inactiveSel = isPartSelected(edit) && edit != editor.m_selection.GetPart();
+                  PushRowColors(isPartSelected(edit), inactiveSel);
+                  // Folder icon and count are outside the ID (after ###) so that the node keeps its open state when they
+                  // change; the ID itself is pointer based so that it also survives a rename
                   const auto countIt = m_groupCounts.find(group);
                   const string &groupName = edit->GetEditable()->GetName();
-                  const string idPart = "###" + groupName;
+                  const string idPart = "###" + std::to_string(reinterpret_cast<uintptr_t>(edit->GetEditable()));
                   const bool wasOpen = ImGui::GetStateStorage()->GetInt(ImGui::GetID(idPart.c_str()), 0) != 0;
                   // Name shortened so that it ends before the count and the eye button
                   const string countText = std::to_string(countIt != m_groupCounts.end() ? countIt->second : 0);
@@ -848,20 +978,33 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
                   const string iconPart = icon + "  "s;
                   const float labelStartX = ImGui::GetCursorScreenPos().x + ImGui::GetTreeNodeToLabelSpacing();
                   const float labelEndX = ImGui::GetWindowPos().x - ImGui::GetScrollX() + eyeX - style.ItemSpacing.x * 2.f - ImGui::CalcTextSize(countText.c_str()).x;
-                  const string groupLabel = iconPart + EllipsizeToWidth(groupName, labelEndX - labelStartX - ImGui::CalcTextSize(iconPart.c_str()).x) + idPart;
+                  const bool renaming = m_renamePart.lock() == edit;
+                  // While renaming, only the icon and the ID are submitted: the input field is overlaid where the name was
+                  const string groupLabel = iconPart + (renaming ? ""s : EllipsizeToWidth(groupName, labelEndX - labelStartX - ImGui::CalcTextSize(iconPart.c_str()).x)) + idPart;
                   const bool groupHidden = !group->IsUIVisible(false);
                   if (groupHidden)
                      ImGui::PushStyleColor(ImGuiCol_Text, EditorTheme::V(EditorTheme::TextFaint));
-                  opened = ChevronTreeNode(groupLabel.c_str(),
-                     ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanFullWidth | (editor.IsPartSelected(edit) ? ImGuiTreeNodeFlags_Selected : 0), icon, isNewPartTarget);
+                  opened = ChevronTreeNode(groupLabel.c_str(), ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanFullWidth | (isPartSelected(edit) ? ImGuiTreeNodeFlags_Selected : 0),
+                     icon, isNewPartTarget);
                   if (groupHidden)
                      ImGui::PopStyleColor();
                   ImGui::PopStyleColor(3);
                   const bool rowHovered = ImGui::IsMouseHoveringRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
                   if (ImGui::IsItemHovered() && ImGui::GetDragDropPayload() == nullptr && groupLabel.substr(0, groupLabel.find("###")).find(groupName) == string::npos)
                      ImGui::SetTooltip("%s", groupName.c_str()); // Full name of an ellipsized row
+                  if (!vpxDragging && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && ImGui::GetMousePos().x >= labelStartX)
+                     RequestRename(edit);
                   partDragSource(edit);
                   partDropTarget(group, true);
+                  if (renaming)
+                  {
+                     // In place rename: the name field is laid over the row where the name is drawn
+                     const ImVec2 itemMin = ImGui::GetItemRectMin();
+                     const float renameX = labelStartX + ImGui::CalcTextSize(iconPart.c_str()).x;
+                     ImGui::SetCursorScreenPos(ImVec2(renameX, itemMin.y));
+                     ImGui::SetNextItemWidth(ImMax(40.f, labelEndX - renameX));
+                     RenderRenameInput(edit->GetEditable());
+                  }
                   if (vpxDragging && !opened && rowHovered)
                   {
                      // Blender opens a collapsed collection hovered while dragging
@@ -878,17 +1021,7 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
                         m_dragHoverGroup = 0;
                      }
                   }
-                  if (ImGui::BeginPopupContextItem())
-                  {
-                     if (ImGui::MenuItem("Select"))
-                        editor.SetSelection(Selection(edit));
-                     if (ImGui::MenuItem("Select Contents"))
-                        editor.SelectPartsInGroup(group);
-                     ImGui::Separator();
-                     if (ImGui::MenuItem("Add Reference Image...", nullptr, false, editor.m_referenceImageOp.CanAdd()))
-                        editor.m_referenceImageOp.OpenAddDialog();
-                     ImGui::EndPopup();
-                  }
+                  RenderPartContextMenu(edit);
                   {
                      // Part count (dim, right aligned before the eye column); the disc behind the icon marks the group new and imported parts are added to
                      ImGui::SameLine(eyeX - style.ItemSpacing.x - ImGui::CalcTextSize(countText.c_str()).x);
@@ -896,7 +1029,7 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
                      if (isNewPartTarget && rowHovered && ImGui::GetIO().MousePos.x >= labelStartX && ImGui::GetIO().MousePos.x <= labelStartX + TextInkBounds(icon).z)
                         ImGui::SetTooltip("New and imported parts are added to this group");
                   }
-                  if (editor.m_table->m_liveBaseTable == nullptr)
+                  if (editor.m_table->m_liveBaseTable == nullptr && !editor.m_table->IsLocked()) // Not on a locked table: toggling marks it dirty
                   {
                      ImGui::SameLine(eyeX);
                      const char *const eyeIcon = group->IsUIVisible(false) ? ICON_LC_EYE : ICON_LC_EYE_OFF;
@@ -985,6 +1118,12 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
             editor.m_selection = Selection(rangeTarget);
          }
       }
+      if (m_deferredMenuAction)
+      {
+         const std::function<void()> action = std::move(m_deferredMenuAction);
+         m_deferredMenuAction = nullptr;
+         action();
+      }
    }
    else
    {
@@ -1033,11 +1172,11 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
          ImGui::TreePop();
       }
       // Collections can only be edited on the base table (the inspected table is a live copy)
-      const bool canEditCollections = editor.m_table->m_liveBaseTable == nullptr;
+      const bool canEditCollections = editor.m_table->m_liveBaseTable == nullptr && !editor.m_table->IsLocked();
       if (m_revealResource && selType == Selection::S_COLLECTION)
          ImGui::SetNextItemOpen(true);
       const bool collectionsOpened = ChevronTreeNode(categoryLabel(ICON_LC_LAYERS, "Collections", editor.m_table->GetCollections().size()));
-      if (ImGui::BeginPopupContextItem())
+      if (const MenuPopupPadding menuPad; ImGui::BeginPopupContextItem())
       {
          ImGui::BeginDisabled(!canEditCollections);
          if (ImGui::MenuItem("New Collection"))
@@ -1115,6 +1254,18 @@ void OutlinerPanel::RenderPane(const AreaRect &rect, const int leafId)
          }
       }
    }
+
+   // A renamed part whose row can not be drawn (collapsed group being revealed, filtered out) gets a few frames before the edit is dropped
+   if (m_renamePart.lock() != nullptr)
+   {
+      if (m_renameRendered)
+         m_renameMissFrames = 0;
+      else if (++m_renameMissFrames > 2)
+         m_renamePart.reset();
+   }
+   else
+      m_renameMissFrames = 0;
+   m_renameRendered = false;
 
    ImGui::PopID();
    m_setAllOpen = -1;

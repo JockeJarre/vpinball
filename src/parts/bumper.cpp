@@ -48,6 +48,8 @@ void Bumper::SetDefaults(const bool fromMouseClick)
    LinkProp(m_d.m_threshold, Threshold);
    LinkProp(m_d.m_capVisible, CapVisible);
    LinkProp(m_d.m_baseVisible, BaseVisible);
+   LinkProp(m_d.m_ringVisible, RingVisible);
+   LinkProp(m_d.m_skirtVisible, SkirtVisible);
    LinkProp(m_d.m_hitEvent, HasHitEvent);
    LinkProp(m_d.m_collidable, Collidable);
    LinkProp(m_d.m_szSurface, Surface);
@@ -76,6 +78,8 @@ void Bumper::WriteRegDefaults()
    LinkProp(m_d.m_threshold, Threshold);
    LinkProp(m_d.m_capVisible, CapVisible);
    LinkProp(m_d.m_baseVisible, BaseVisible);
+   LinkProp(m_d.m_ringVisible, RingVisible);
+   LinkProp(m_d.m_skirtVisible, SkirtVisible);
    LinkProp(m_d.m_hitEvent, HasHitEvent);
    LinkProp(m_d.m_collidable, Collidable);
    LinkProp(m_d.m_szSurface, Surface);
@@ -105,14 +109,18 @@ STDMETHODIMP Bumper::InterfaceSupportsErrorInfo(REFIID riid)
 
 void Bumper::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
    const float height = m_ptable->GetSurfaceHeight(m_d.m_szSurface, m_d.m_vCenter.x, m_d.m_vCenter.y);
    if (isUI)
    {
-      HitCircle *const pcircle = new HitCircle(this, m_d.m_vCenter, m_d.m_radius, height, height + m_d.m_heightScale);
-      physics->AddCollider(pcircle, isUI);
+      // The UI quadtree is a single quadtree in the playfield space: the UI collider bakes the part's reference space transform
+      const Matrix3D uiSpace = m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform;
+      const Vertex3Ds c0 = uiSpace * Vertex3Ds(m_d.m_vCenter.x, m_d.m_vCenter.y, height);
+      const Vertex3Ds c1 = uiSpace * Vertex3Ds(m_d.m_vCenter.x, m_d.m_vCenter.y, height + m_d.m_heightScale);
+      HitCircle *const pcircle = new HitCircle(this, Vertex2D(c0.x, c0.y), m_d.m_radius, c0.z, c1.z);
+      AddHitObject(physics, pcircle, isUI);
    }
    else
    {
@@ -121,12 +129,13 @@ void Bumper::PhysicSetup(PhysicsEngine* physics, const bool isUI)
       phitcircle->m_enabled = m_d.m_collidable;
       phitcircle->m_scatter = ANGTORAD(m_d.m_scatter);
       m_pbumperhitcircle = phitcircle;
-      physics->AddCollider(phitcircle, isUI);
+      AddHitObject(physics, phitcircle, isUI);
    }
 }
 
 void Bumper::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
+   ReleaseHitObjects(isUI);
    if (!isUI)
       m_pbumperhitcircle = nullptr;
 }

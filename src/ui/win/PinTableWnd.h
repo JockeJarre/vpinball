@@ -73,6 +73,7 @@ public:
    void SetCleanPoint(SaveDirtyState sds) final;
    void StartUndo();
    void StopUndo();
+   PinUndo &GetUndo() { return m_undo; } // For edits recording their own actions (e.g. the physics profile wizard)
 
    // Multi-selection manipulation: applies the transform to all the selected parts at once
    Vertex2D GetMultiSelCenter() const;
@@ -145,6 +146,7 @@ public:
    void OnDirtyStateChanged(SaveDirtyState sds) final;
    void OnTableBoundsChanged() final;
    void SetScript(const string &script) final;
+   void OnScriptChanged() final;
    void OnScriptableAdded(IScriptable *scriptable, bool global) final;
    void OnScriptableRemoved(IScriptable *scriptable) final;
    void OnScriptableRenamed(IScriptable *scriptable, const string &newName) final; // Must be called before the rename, as the code view finds the item by its current name

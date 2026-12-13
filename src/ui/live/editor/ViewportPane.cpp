@@ -78,6 +78,8 @@ void ViewportPane::OnUnhosted()
       m_editor.m_captureVp = nullptr;
    if (m_editor.m_hoverVp == this)
       m_editor.m_hoverVp = nullptr;
+   if (m_editor.m_lastHoverVp == this)
+      m_editor.m_lastHoverVp = nullptr;
    CancelGizmoDrag();
    if (m_view != nullptr)
    {
@@ -230,6 +232,13 @@ bool ViewportPane::RayPlaneHit(const ImVec2& pos, const Vertex3Ds& planePt, cons
    Vertex3Ds a, b;
    if (!PickRay(pos, a, b))
       return false;
+   if (m_op.op != ImGuizmo::OPERATION(0))
+   {
+      // The op's points are expressed in the selection's reference space, the pick ray in the view's
+      const Matrix3D toOp = Matrix3D::MatrixInverse(m_op.toView);
+      a = toOp * a;
+      b = toOp * b;
+   }
    const Vertex3Ds dir = b - a;
    const float denom = normal.Dot(dir);
    if (fabsf(denom) < 1e-10f)
@@ -244,6 +253,13 @@ Vertex3Ds ViewportPane::ClosestPointOnAxis(const ImVec2& pos, const Vertex3Ds& a
    Vertex3Ds a, b;
    if (!PickRay(pos, a, b))
       return m_op.pivot;
+   if (m_op.op != ImGuizmo::OPERATION(0))
+   {
+      // The op's points are expressed in the selection's reference space, the pick ray in the view's
+      const Matrix3D toOp = Matrix3D::MatrixInverse(m_op.toView);
+      a = toOp * a;
+      b = toOp * b;
+   }
    const Vertex3Ds rayDir = b - a;
    const Vertex3Ds w0 = m_op.pivot - a;
    const float uu = axisDir.Dot(axisDir);
@@ -259,7 +275,13 @@ void ViewportPane::BeginTransformOp(const ImGuizmo::OPERATION operation)
    m_measureMode = false; // Arming a transform op moves away from measure mode
    Matrix3D transform;
    if (!m_editor.GetSelectionTransform(transform) || m_editor.m_table->IsLocked() || !m_editor.IsSelectionInViewDomain(m_viewType == ViewMode::DesktopBackdrop))
+   {
+      // The only refusal worth reporting: the selected part exists but its UI lock blocks the transform
+      const std::shared_ptr<EditorUIPart>& part = m_editor.m_pointEditPart != nullptr ? m_editor.m_pointEditPart : m_editor.m_selection.GetPart();
+      if (part != nullptr && part->GetEditable()->IsUILocked())
+         m_editor.NotifyLockedPart(part->GetEditable());
       return;
+   }
    if (m_op.op != ImGuizmo::OPERATION(0))
    {
       // Re-armed mid op (Blender switches operator): keep the start snapshot and the undo mark
@@ -283,6 +305,8 @@ void ViewportPane::BeginTransformOp(const ImGuizmo::OPERATION operation)
    m_op.constrained = false;
    m_op.constraintPointValid = false;
    m_op.angleOffset = 0.f;
+   // The op works in the selection's reference space: remember the conversion to the view's space for picking & overlay draws
+   m_op.toView = PartSpaceToView(m_editor.m_pointEditPart != nullptr ? m_editor.m_pointEditPart->GetEditable() : m_editor.m_selection.GetPart()->GetEditable());
    m_op.startTransform = transform;
    m_op.pivot = transform.GetOrthoNormalPos();
    // Rotate & scale pivot about the part's authored center, not its transform origin (a surface's
@@ -294,14 +318,16 @@ void ViewportPane::BeginTransformOp(const ImGuizmo::OPERATION operation)
       m_op.pivot = Vertex3Ds(center.x, center.y, m_op.pivot.z);
    }
    m_op.startMouse = ImGui::GetMousePos();
-   // Table-space camera forward: a free grab moves in the pivot plane parallel to the view, a
-   // free rotate spins around it. In restricted (2D) contexts both lock to the context's missing
-   // axis instead (like the gizmo's automatic plane restriction)
+   // Camera forward, re-expressed in the op's space (the view renders in the pane's left over space
+   // reference): a free grab moves in the pivot plane parallel to the view, a free rotate spins
+   // around it. In restricted (2D) contexts both lock to the context's missing axis instead (like
+   // the gizmo's automatic plane restriction)
    Matrix3D view, proj;
    if (GetViewProjLH(view, proj))
    {
       view.Invert();
-      m_op.viewDir = view.GetOrthoNormalDir();
+      m_op.viewDir = Matrix3D::MatrixInverse(m_op.toView).MultiplyVectorNoTranslate(view.GetOrthoNormalDir());
+      m_op.viewDir.Normalize();
    }
    else
       m_op.viewDir = Vertex3Ds(0.f, 0.f, 1.f);
@@ -311,6 +337,8 @@ void ViewportPane::BeginTransformOp(const ImGuizmo::OPERATION operation)
    m_op.grabStartPoint = m_op.pivot;
    RayPlaneHit(m_op.startMouse, m_op.pivot, m_op.viewDir, m_op.grabStartPoint);
    m_op.selection = m_editor.m_multiSel;
+   // Locked parts in the selection are skipped by the op apply: say so instead of silently ignoring them
+   m_editor.NotifyLockedParts((int)std::ranges::count_if(m_op.selection, [](const std::shared_ptr<EditorUIPart>& part) { return part->GetEditable()->IsUILocked(); }));
    m_op.pointSelection = m_editor.m_pointSel;
    m_op.centerSelected = m_editor.m_centerSelected;
    m_op.changed = false;
@@ -462,28 +490,35 @@ void ViewportPane::ApplyTransformOpDelta()
             if (!m_op.snapPointsBuilt)
             {
                m_op.snapPointsBuilt = true;
+               const Matrix3D invToView = Matrix3D::MatrixInverse(m_op.toView);
                for (const auto& uiPart : m_editor.m_editables)
                {
                   IEditable* const editable = uiPart->GetEditable();
                   if (editable == nullptr || editable->GetItemType() == eItemPartGroup || editable->GetItemType() == eItemBall || m_editor.IsPartSelected(uiPart)
                      || !editable->IsUIVisible(true))
                      continue;
-                  m_op.snapPoints.push_back(editable->GetCenter());
+                  // Snap candidates are kept in the op's space: each part's points go through its own reference space
+                  const Matrix3D toOp = PartSpaceToView(editable) * invToView;
+                  const Vertex3Ds center = toOp * Vertex3Ds(editable->GetCenter().x, editable->GetCenter().y, 0.f);
+                  m_op.snapPoints.emplace_back(center.x, center.y);
                   if (DragPointCurve* const curve = uiPart->GetDragPointCurve())
                      for (const auto& point : curve->GetPoints())
-                        m_op.snapPoints.emplace_back(point->GetX(), point->GetY());
+                     {
+                        const Vertex3Ds p = toOp * Vertex3Ds(point->GetX(), point->GetY(), 0.f);
+                        m_op.snapPoints.emplace_back(p.x, p.y);
+                     }
                   if (m_op.snapPoints.size() > 20000)
                      break;
                }
             }
             const Vertex3Ds moved = m_op.pivot + delta;
-            const ImVec2 movedPx = Project(moved);
+            const ImVec2 movedPx = Project(m_op.toView * moved);
             const float maxDist = 14.f * m_editor.m_liveUI.GetDPI();
             float best = maxDist;
             Vertex2D snapped(0.f, 0.f);
             for (const Vertex2D& candidate : m_op.snapPoints)
             {
-               const ImVec2 screen = Project(Vertex3Ds(candidate.x, candidate.y, moved.z));
+               const ImVec2 screen = Project(m_op.toView * Vertex3Ds(candidate.x, candidate.y, moved.z));
                const float dist = hypotf(screen.x - movedPx.x, screen.y - movedPx.y);
                if (dist < best)
                {
@@ -498,7 +533,7 @@ void ViewportPane::ApplyTransformOpDelta()
                delta.y = snapped.y - m_op.pivot.y;
                for (int i = 0; i < 3; ++i)
                   m_op.delta[i] = delta.Dot(OpAxisDir(i));
-               ImGui::GetForegroundDrawList()->AddCircle(Project(m_op.pivot + delta), 7.f * m_editor.m_liveUI.GetDPI(), EditorTheme::Accent, 16, 2.f);
+               ImGui::GetForegroundDrawList()->AddCircle(Project(m_op.toView * (m_op.pivot + delta)), 7.f * m_editor.m_liveUI.GetDPI(), EditorTheme::Accent, 16, 2.f);
             }
          }
          if (!snappedToPoint && m_editor.m_snapMove > 0.f)
@@ -552,7 +587,7 @@ void ViewportPane::ApplyTransformOpDelta()
       }
       else
       {
-         const ImVec2 pivotPx = Project(m_op.pivot);
+         const ImVec2 pivotPx = Project(m_op.toView * m_op.pivot);
          const float d0 = max(1.f, sqrtf((mouse.x - pivotPx.x) * (mouse.x - pivotPx.x) + (mouse.y - pivotPx.y) * (mouse.y - pivotPx.y)));
          const float d1 = max(1.f, sqrtf((m_op.startMouse.x - pivotPx.x) * (m_op.startMouse.x - pivotPx.x) + (m_op.startMouse.y - pivotPx.y) * (m_op.startMouse.y - pivotPx.y)));
          float s = 1.f + (d0 / d1 - 1.f) * precision;
@@ -646,6 +681,10 @@ bool ViewportPane::PickDepthPoint(const ImVec2& mousePos, vec3& point)
    Vertex3Ds a, b;
    if (!PickRay(mousePos, a, b))
       return false;
+   // The orbit pivot works in the playfield space: the pick ray & result are re-expressed from the view's space
+   const Matrix3D toPlayfield = ViewSpaceTransform();
+   a = toPlayfield * a;
+   b = toPlayfield * b;
    float t = -1.f;
    vector<HitTestResult> hits;
    RayCastParts(mousePos, hits);
@@ -836,9 +875,21 @@ void ViewportPane::FrameSelection()
 
 void ViewportPane::FrameAll()
 {
-   // Camera framing the whole table (Blender's View All, Home)
+   // Camera framing the whole table (Blender's View All, Home): the playfield bounds extended with the
+   // visible parts living outside of it in a non playfield reference space (room, ...). Playfield
+   // parts outside of the table rectangle (display reels, helpers, ...) are left out like before
    const PinTable* const table = m_editor.m_table;
-   FrameBounds(FRect3D(0.f, table->m_right, 0.f, table->m_bottom, 0.f, table->m_glassTopHeight));
+   const bool backdrop = m_viewType == ViewMode::DesktopBackdrop;
+   FRect3D bounds;
+   bounds.Clear();
+   for (const auto& part : m_editor.m_editables)
+      if (part->GetEditable()->m_desktopBackdrop == backdrop && part->GetEditable()->IsUIVisible(true)
+         && (backdrop || part->GetEditable()->GetReferenceSpace() != PartGroupData::SpaceReference::Playfield))
+         m_editor.ExtendBoundsWithPart(bounds, part);
+   if (!backdrop)
+      bounds.Extend(FRect3D(0.f, table->m_right, 0.f, table->m_bottom, 0.f, table->m_glassTopHeight));
+   if (bounds.left <= bounds.right)
+      FrameBounds(bounds);
 }
 
 void ViewportPane::FrameBounds(const FRect3D& bounds)
@@ -1015,9 +1066,23 @@ bool ViewportPane::SetupOverlay(LiveRenderContext* const ctx, ImDrawList* const 
    if (!GetViewProjLH(view, proj) || m_imageRect.Width() <= 0.f || m_imageRect.Height() <= 0.f)
       return false;
    ctx->SetPaneProjection(view * proj, ImVec2(m_imageRect.x0, m_imageRect.y0), ImVec2(1.f, 1.f), m_imageRect.Width() * 0.5f, m_imageRect.Height() * 0.5f);
+   // The UI colliders are kept in the playfield space (the UI quadtree is a single quadtree): re-express them in the view's space
+   ctx->SetColliderSpaceTransform(Matrix3D::MatrixInverse(ViewSpaceTransform()));
    if (drawList != nullptr)
       drawList->PushClipRect(ImVec2(m_imageRect.x0, m_imageRect.y0), ImVec2(m_imageRect.x1, m_imageRect.y1), true);
    return true;
+}
+
+Matrix3D ViewportPane::ViewSpaceTransform() const
+{
+   // The view's space reference is the one of the last part recorded into it (see RenderView::SetSpaceReference)
+   return m_view != nullptr ? m_editor.m_table->GetSceneLayout().GetSpaceToPlayfieldTransform(m_view->GetSpaceReference()).m_transform : Matrix3D::MatrixIdentity();
+}
+
+Matrix3D ViewportPane::PartSpaceToView(const IEditable* const editable) const
+{
+   // Part space -> playfield -> the view's current reference space (the inverse mapping)
+   return (editable != nullptr ? m_editor.PartSpaceTransform(editable) : Matrix3D::MatrixIdentity()) * Matrix3D::MatrixInverse(ViewSpaceTransform());
 }
 
 void ViewportPane::RenderPane(const AreaRect& rect, const int leafId)
@@ -1027,11 +1092,11 @@ void ViewportPane::RenderPane(const AreaRect& rect, const int leafId)
    if (m_view == nullptr)
    {
       m_view = editor.m_renderer->CreateEditorView();
-      m_view->m_outputWnd = editor.m_player->m_playfieldWnd; // The view draws to its output area of the shared window backbuffer
-      m_view->m_renderOverlay3D = true;
-      m_view->m_applyPostFX = false; // Keep per-pane rendering cheap: no postprocess tail
+      m_view->SetOutputWindow(editor.m_player->m_playfieldWnd); // The view draws to its output area of the shared window backbuffer
+      m_view->SetRenderOverlay3D(true);
+      m_view->SetApplyPostFX(false); // Keep per-pane rendering cheap: no postprocess tail
    }
-   m_view->m_renderScene = true; // The leaf is shown (Reset by the editor for hidden leaves)
+   m_view->SetRenderScene(true); // The leaf is shown (Reset by the editor for hidden leaves)
 
    char name[40];
    snprintf(name, sizeof(name), "##Pane%d", leafId);
@@ -1156,13 +1221,14 @@ void ViewportPane::RenderPane(const AreaRect& rect, const int leafId)
          ImGui::SetCursorPosX(rightX);
       if (IconButtonInk(ICON_LC_STICKY_NOTE, "##Overlays")) // Overlay options popover
          ImGui::OpenPopup("Overlay Popup");
-      if (ImGui::BeginPopup("Overlay Popup"))
+      if (const MenuPopupPadding menuPad; ImGui::BeginPopup("Overlay Popup"))
       {
-         ImGui::TextUnformatted("Overlays:");
+         ImGui::MenuItem("Overlays", nullptr, false, false);
          ImGui::Separator();
          ImGui::Checkbox("Overlay selection", &editor.m_selectionOverlay);
          ImGui::Separator();
-         ImGui::TextUnformatted("Physic Overlay:");
+         ImGui::MenuItem("Physic Overlay", nullptr, false, false);
+         ImGui::Separator();
          if (ImGui::RadioButton("None", editor.m_physOverlay == EditorUI::PhysicOverlay::None))
             editor.m_physOverlay = EditorUI::PhysicOverlay::None;
          if (ImGui::RadioButton("Selected", editor.m_physOverlay == EditorUI::PhysicOverlay::Selected))
@@ -1174,13 +1240,13 @@ void ViewportPane::RenderPane(const AreaRect& rect, const int leafId)
       ImGui::SameLine();
       if (IconButtonInk(ICON_LC_FILTER, "##SelFilter")) // Selection filter popover
          ImGui::OpenPopup("Selection filter Popup");
-      if (ImGui::BeginPopup("Selection filter Popup"))
+      if (const MenuPopupPadding menuPad; ImGui::BeginPopup("Selection filter Popup"))
       {
          bool pf = EditorUI::HasFlag(editor.m_selectionFilter, EditorUI::SelectionFilter::Playfield);
          bool prims = EditorUI::HasFlag(editor.m_selectionFilter, EditorUI::SelectionFilter::Primitives);
          bool lights = EditorUI::HasFlag(editor.m_selectionFilter, EditorUI::SelectionFilter::Lights);
          bool flashers = EditorUI::HasFlag(editor.m_selectionFilter, EditorUI::SelectionFilter::Flashers);
-         ImGui::TextUnformatted("Selection filters:");
+         ImGui::MenuItem("Selection filters", nullptr, false, false);
          ImGui::Separator();
          if (ImGui::Checkbox("Playfield", &pf))
             editor.m_selectionFilter = pf ? (editor.m_selectionFilter | EditorUI::SelectionFilter::Playfield) : (editor.m_selectionFilter & ~EditorUI::SelectionFilter::Playfield);
@@ -1220,7 +1286,7 @@ void ViewportPane::RenderPane(const AreaRect& rect, const int leafId)
       ImGui::OpenPopup("Add Part");
    }
    ImGui::SetNextWindowPos(editor.m_addPartPopupPos, ImGuiCond_Appearing);
-   if (ImGui::BeginPopup("Add Part"))
+   if (const MenuPopupPadding menuPad; ImGui::BeginPopup("Add Part"))
    {
       editor.RenderAddPartPicker();
       ImGui::EndPopup();
@@ -1233,12 +1299,12 @@ void ViewportPane::RenderPane(const AreaRect& rect, const int leafId)
    const ImVec2 disp = ImGui::GetIO().DisplaySize;
    // Defer the render target chain rebuild while an area op is resizing the pane: recreating all the view and
    // probe targets on every mouse move breaks the accumulated renders (darkened view) and stalls the frame
-   m_view->m_deferResize = editor.m_splitDragNode >= 0 || editor.m_areaDrag.active;
+   m_view->SetDeferResize(editor.m_splitDragNode >= 0 || editor.m_areaDrag.active);
    const bool validArea = avail.x > 0.f && avail.y > 0.f; // A degenerate area (collapsed pane) must not drive the view's output rect
    if (validArea)
       m_view->SetOutputArea(vec4(m_imageRect.x0 / disp.x, m_imageRect.y0 / disp.y, m_imageRect.x1 / disp.x, m_imageRect.y1 / disp.y));
    else
-      m_view->m_renderScene = false;
+      m_view->SetRenderScene(false);
    ImGui::InvisibleButton("##view", ImVec2(max(1.f, avail.x), max(1.f, avail.y)));
    m_viewItemId = ImGui::GetItemID(); // The pane's scene item: its ID must not count as a widget (see RenderAreaCorners)
    m_hovered = ImGui::IsItemHovered();
@@ -1256,13 +1322,11 @@ void ViewportPane::RenderPane(const AreaRect& rect, const int leafId)
 
    // Per frame view setup: editor flags and shading; the camera of the edit viewport is pushed by
    // RenderUI, the other panes restore their stored camera state
-   m_view->m_editorView = camMode != ViewMode::PreviewCam; // A render preview displays the game view, not an editor view
-   m_view->m_editorBackdropEdit = camMode == ViewMode::DesktopBackdrop;
+   m_view->SetEditorState(camMode != ViewMode::PreviewCam, // A render preview displays the game view, not an editor view
+      camMode == ViewMode::DesktopBackdrop);
    const ViewSetupID modeOverride = camMode == ViewMode::PreviewCam ? m_viewMode : BG_INVALID;
-   if (m_view->m_viewModeOverride != modeOverride)
-      m_view->m_isStaticPrepassDirty = true; // A mode change alters the backdrop/visibility: the accumulated scene is stale
-   m_view->m_viewModeOverride = modeOverride;
-   m_view->m_shadeMode = m_shadeMode;
+   m_view->SetViewModeOverride(modeOverride);
+   m_view->SetShadeMode(m_shadeMode);
 }
 
 void ViewportPane::BoxSelectParts(const ImVec2& cornerA, const ImVec2& cornerB, bool add)
@@ -1285,7 +1349,7 @@ void ViewportPane::BoxSelectParts(const ImVec2& cornerA, const ImVec2& cornerB, 
       Matrix3D transform;
       const Vertex2D center = editable->GetCenter();
       // Parts without a transform (timer,...) are still selectable: pick by their center instead
-      const Vertex3Ds pos3d = (uiPart->GetTransform(transform) != EditorUIPart::TM_None) ? transform.GetOrthoNormalPos() : Vertex3Ds(center.x, center.y, 0.f);
+      const Vertex3Ds pos3d = PartSpaceToView(editable) * ((uiPart->GetTransform(transform) != EditorUIPart::TM_None) ? transform.GetOrthoNormalPos() : Vertex3Ds(center.x, center.y, 0.f));
       const ImVec2 pos = ctx.Project(pos3d);
       if (pos.x >= boxMin.x && pos.x <= boxMax.x && pos.y >= boxMin.y && pos.y <= boxMax.y && !m_editor.IsPartSelected(uiPart))
          m_editor.m_multiSel.push_back(uiPart);
@@ -1303,10 +1367,11 @@ void ViewportPane::BoxSelectPoints(const ImVec2& cornerA, const ImVec2& cornerB,
    SetupOverlay(&ctx, nullptr);
    const ImVec2 boxMin(std::min(cornerA.x, cornerB.x), std::min(cornerA.y, cornerB.y));
    const ImVec2 boxMax(std::max(cornerA.x, cornerB.x), std::max(cornerA.y, cornerB.y));
+   const Matrix3D toView = PartSpaceToView(m_editor.m_pointEditPart->GetEditable());
    if (m_editor.m_pointEditCenter)
    {
       // In center edit mode, select the part's center point if it projects inside the box
-      const ImVec2 pos = ctx.Project(m_editor.m_pointEditPart->GetEditCenter());
+      const ImVec2 pos = ctx.Project(toView * m_editor.m_pointEditPart->GetEditCenter());
       if (!add)
          m_editor.m_centerSelected = false;
       if (pos.x >= boxMin.x && pos.x <= boxMax.x && pos.y >= boxMin.y && pos.y <= boxMax.y)
@@ -1315,7 +1380,7 @@ void ViewportPane::BoxSelectPoints(const ImVec2& cornerA, const ImVec2& cornerB,
    }
    for (const auto& point : m_editor.m_pointEditPart->GetDragPointCurve()->GetPoints())
    {
-      const ImVec2 pos = ctx.Project(Vertex3Ds(point->GetX(), point->GetY(), m_editor.m_pointEditPart->GetDragPointZ(point.get())));
+      const ImVec2 pos = ctx.Project(toView * Vertex3Ds(point->GetX(), point->GetY(), m_editor.m_pointEditPart->GetDragPointZ(point.get())));
       if (pos.x >= boxMin.x && pos.x <= boxMax.x && pos.y >= boxMin.y && pos.y <= boxMax.y && !m_editor.IsPointSelected(point.get()))
          m_editor.m_pointSel.push_back(point.get());
    }
@@ -1519,6 +1584,8 @@ void ViewportPane::RenderStatusOverlay()
       ImGui::TextUnformatted(gizmoLabel);
       ImGui::SetCursorPos(ImVec2(lineStart, ImGui::GetCursorPosY() + ImGui::GetStyle().FramePadding.y));
    }
+   if (m_editor.m_table->IsLocked())
+      ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), ICON_LC_LOCK " Table locked: editing is disabled");
    switch (m_viewType)
    {
    case ViewMode::PreviewCam: ImGui::TextUnformatted("Preview Camera"); break;
@@ -1545,8 +1612,8 @@ void ViewportPane::RenderStatusOverlay()
       // Reference space shared by the selection (undefined when it mixes spaces or holds backdrop parts)
       if (const std::optional<PartGroupData::SpaceReference> space = m_editor.GetSelectionSpace(); space.has_value())
       {
-         const char* const spaceNames[] = { "Playfield", "Cabinet", "Cabinet Feet", "Room" };
-         const int spaceIndex = clamp(static_cast<int>(*space), 0, 3);
+         const char* const spaceNames[] = { "Inherit", "Playfield", "Room" };
+         const int spaceIndex = clamp(static_cast<int>(*space), 1, 2);
          ImGui::Text("Space: %s", spaceNames[spaceIndex]);
       }
    }
@@ -1618,6 +1685,32 @@ void ViewportPane::RenderStatusOverlay()
    ImGui::End();
 }
 
+void ViewportPane::RenderSceneParts(LiveRenderContext& ctx)
+{
+   const bool backdrop = m_viewType == ViewMode::DesktopBackdrop;
+   for (const auto& uiPart : m_editor.m_editables)
+   {
+      // A render preview updates the display state of every part, the previewed game mode deciding
+      // which of them render (e.g. desktop mode also shows the backdrop parts); the other views
+      // only cover the parts of their own domain
+      if (m_viewType != ViewMode::PreviewCam && uiPart->GetEditable()->m_desktopBackdrop != backdrop)
+         continue;
+      uiPart->Render(ctx);
+   }
+}
+
+void ViewportPane::PrepareScene()
+{
+   if (m_view == nullptr)
+      return;
+   // Update the parts' display state for this pane's view before it records the scene: a render
+   // preview shows them with the state the game will have at play startup (their authored
+   // visibility, the layer visibility masks being applied by the view's record), the other views
+   // with the editor's UI visibility
+   LiveRenderContext ctx(m_editor.m_player, nullptr, m_viewType, m_shadeMode, (m_editor.m_table->m_liveBaseTable != nullptr) && m_editor.m_player->IsPlaying());
+   RenderSceneParts(ctx);
+}
+
 void ViewportPane::Render3D()
 {
    if (m_view == nullptr)
@@ -1625,7 +1718,7 @@ void ViewportPane::Render3D()
    // Setup the MVP of the view being recorded with this pane's camera: the default table layout
    // for the preview camera, else the pane's stored camera converted to the renderer's left handed space
    if (m_viewType == ViewMode::PreviewCam || !m_cameraValid)
-      m_view->InitLayout();
+      m_view->InvalidateLayout();
    else
    {
       const Matrix3D RH2LH = Matrix3D::MatrixScale(1.f, 1.f, -1.f);
@@ -1644,8 +1737,6 @@ void ViewportPane::Render3D()
    // Reference space axes: the origin axes (and playfield/glass bounds) of the space shared by the
    // selection. When the selection does not define a single space (empty, mixed or holding backdrop
    // parts), the playfield space is drawn, plus the room one when a visible part actually uses it
-   // (in live edit the cabinet & cabinet feet spaces coincide with the room one, as they only
-   // differ by the user space settings which are not applied there)
    PartGroupData::SpaceReference spaces[2];
    int spaceCount = 0;
    if (m_viewType == ViewMode::EditorCam && m_showSpaceAxes)
@@ -1654,12 +1745,12 @@ void ViewportPane::Render3D()
          spaces[spaceCount++] = *space;
       else
       {
-         spaces[spaceCount++] = PartGroupData::SpaceReference::SR_PLAYFIELD;
+         spaces[spaceCount++] = PartGroupData::SpaceReference::Playfield;
          // The room axes are only relevant when a visible part actually uses a non playfield space
          for (IEditable* const part : m_editor.m_table->GetParts())
-            if (!part->m_desktopBackdrop && part->IsUIVisible(true) && EditorUI::GetPartSpace(part) != PartGroupData::SpaceReference::SR_PLAYFIELD)
+            if (!part->m_desktopBackdrop && part->IsUIVisible(true) && part->GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
             {
-               spaces[spaceCount++] = PartGroupData::SpaceReference::SR_ROOM;
+               spaces[spaceCount++] = PartGroupData::SpaceReference::Room;
                break;
             }
       }
@@ -1700,7 +1791,7 @@ void ViewportPane::Render3D()
          // them (the same "Top Orthographic" test as the status overlay's camera info line)
          int segments[7];
          int segmentCount;
-         if (space == PartGroupData::SpaceReference::SR_PLAYFIELD)
+         if (space == PartGroupData::SpaceReference::Playfield)
          {
             const bool fromAbove = !m_perspectiveCam && m_predefinedView == PredefinedView::Top;
             segmentCount = fromAbove ? 3 : 5;
@@ -1730,15 +1821,10 @@ void ViewportPane::Render3D()
       for (size_t i = cmdBase; i < rd->GetCurrentPass()->m_commands.size(); i++)
          rd->GetCurrentPass()->m_commands[i]->SetTransparent(true);
       rd->m_basicShader->SetVector(ShaderUniform::staticColor_Alpha, 1.f, 1.f, 1.f, 1.f);
-      m_view->SetSpaceReference(PartGroupData::SpaceReference::SR_PLAYFIELD, true);
+      m_view->SetSpaceReference(PartGroupData::SpaceReference::Playfield, true);
    }
 
-   for (const auto& uiPart : m_editor.m_editables)
-   {
-      if (uiPart->GetEditable()->m_desktopBackdrop != backdrop)
-         continue;
-      uiPart->Render(ctx);
-   }
+   RenderSceneParts(ctx);
    // Selection overlay: the parts' 3D-rendered selection wireframes must be recorded into this
    // pane's view (drawn with its MVP), suspended while a save is running (the part renders would
    // write into the parts' data being serialized on the worker thread)
@@ -1762,16 +1848,16 @@ void ViewportPane::Render3D()
 const ViewportPane::SpaceAxes* ViewportPane::EnsureSpaceAxesMesh(const PartGroupData::SpaceReference space)
 {
    PinTable* const table = m_editor.m_table;
-   // One mesh per space variant (playfield bounds vs infinite room axes): the cabinet & cabinet feet
+   // One mesh per space variant (playfield bounds vs infinite room axes): all the non playfield
    // spaces share the room mesh, just like they share its transform (see RenderView::SetSpaceReference)
-   SpaceAxes& axes = m_spaceAxes[space == PartGroupData::SpaceReference::SR_PLAYFIELD ? 0 : 1];
+   SpaceAxes& axes = m_spaceAxes[space == PartGroupData::SpaceReference::Playfield ? 0 : 1];
    // The mesh is made of 7 segments (index ranges in ranges): the playfield outline, the
    // X/Y/Z axes, the glass box, and the negative halves of the X/Y axes. The playfield space gets the
    // outline, the X/Y axes bounded to it, the glass box and the Z axis; the other spaces get 'infinite'
    // X/Y axes split at the origin so the negative side can be dimmed. The glass box and Z axis are drawn
    // or not depending on the camera (see Render3D), they do not take part in the rebuild decision.
    float bounds[6] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-   if (space == PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (space == PartGroupData::SpaceReference::Playfield)
    {
       bounds[0] = table->m_left;
       bounds[1] = table->m_top;
@@ -1806,7 +1892,7 @@ const ViewportPane::SpaceAxes* ViewportPane::EnsureSpaceAxesMesh(const PartGroup
       axes.ranges[seg * 2] = start;
       axes.ranges[seg * 2 + 1] = (uint32_t)indices.size() - start;
    };
-   if (space == PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (space == PartGroupData::SpaceReference::Playfield)
    {
       const float l = bounds[0], t = bounds[1], r = bounds[2], b = bounds[3], gb = bounds[4], gt = bounds[5];
       axes.center = Vertex3Ds((l + r) * 0.5f, (t + b) * 0.5f, 0.f);
@@ -1874,6 +1960,10 @@ void ViewportPane::RayCastParts(const ImVec2& mousePos, vector<HitTestResult>& v
    Vertex3Ds v3d, v3d2;
    if (!PickRay(mousePos, v3d, v3d2))
       return;
+   // The UI quadtree is a single quadtree in the playfield space: re-express the pick ray there
+   const Matrix3D toPlayfield = ViewSpaceTransform();
+   v3d = toPlayfield * v3d;
+   v3d2 = toPlayfield * v3d2;
 
    // FIXME This is not really great as:
    // - picking depends on what was visible/enabled when quadtree was built (lazily at first pick), and also uses the physics quadtree for some parts
@@ -1906,24 +1996,28 @@ void ViewportPane::HitTestMarkers(const ImVec2& mousePos, vector<std::pair<float
    // Depth along the pick ray, in the same [0,1] parameter space as the collider hit times
    const auto rayParam
       = [&nearPt, &dir, dirLenSq](const Vertex3Ds& p) { return (dirLenSq > 1e-10f) ? ((p.x - nearPt.x) * dir.x + (p.y - nearPt.y) * dir.y + (p.z - nearPt.z) * dir.z) / dirLenSq : 0.5f; };
+   // The UI colliders are kept in the playfield space (the UI quadtree is a single quadtree): re-express their bounds in the view's space
+   const Matrix3D colliderToView = Matrix3D::MatrixInverse(ViewSpaceTransform());
    for (const auto& uiPart : m_editor.m_editables)
    {
       IEditable* const editable = uiPart->GetEditable();
       // Only the parts the ray cast cannot hit: part groups are excluded from picking anyway
       if (editable == nullptr || editable->GetItemType() == eItemPartGroup || !m_editor.IsEditablePickable(editable, m_viewType == ViewMode::DesktopBackdrop))
          continue;
-      const vector<HitObject*> hitObjects = (editable->GetIHitable() != nullptr) ? m_editor.m_player->m_physics->GetUIHitObjects(editable) : vector<HitObject*>();
+      static const vector<HitObject*> noHitObjects;
+      const vector<HitObject*>& hitObjects = (editable->GetIHitable() != nullptr) ? m_editor.m_player->m_physics->GetUIHitObjects(editable) : noHitObjects;
       if (hitObjects.empty())
       {
          // Collider-less parts (timer, light sequencer,...): pick by their projected center
          const Vertex2D center = editable->GetCenter();
-         const ImVec2 pos = ctx.Project(Vertex3Ds(center.x, center.y, 0.f));
+         const Vertex3Ds pos3d = PartSpaceToView(editable) * Vertex3Ds(center.x, center.y, 0.f);
+         const ImVec2 pos = ctx.Project(pos3d);
          if (pos.x == FLT_MAX)
             continue;
          const float dx = pos.x - mousePos.x;
          const float dy = pos.y - mousePos.y;
          if (dx * dx + dy * dy <= maxDist * maxDist)
-            hits.emplace_back(rayParam(Vertex3Ds(center.x, center.y, 0.f)), uiPart);
+            hits.emplace_back(rayParam(pos3d), uiPart);
          continue;
       }
       // Flat colliders seen edge-on (a perfectly vertical flasher in a side view,...) lie in a plane
@@ -1939,7 +2033,7 @@ void ViewportPane::HitTestMarkers(const ImVec2& mousePos, vector<std::pair<float
          float objT = FLT_MAX;
          for (int i = 0; i < 8; ++i)
          {
-            const Vertex3Ds c((i & 1) ? bb.right : bb.left, (i & 2) ? bb.bottom : bb.top, (i & 4) ? bb.zhigh : bb.zlow);
+            const Vertex3Ds c = colliderToView * Vertex3Ds((i & 1) ? bb.right : bb.left, (i & 2) ? bb.bottom : bb.top, (i & 4) ? bb.zhigh : bb.zlow);
             const ImVec2 p = ctx.Project(c);
             if (p.x == FLT_MAX)
             {
@@ -1967,10 +2061,17 @@ void ViewportPane::HitTestMarkers(const ImVec2& mousePos, vector<std::pair<float
 
 Vertex2D ViewportPane::UnprojectToPlane(const ImVec2& mousePos, float z) const
 {
-   // Compute this pane's mouse ray and intersect it with the table plane at the given Z coordinate
+   return UnprojectToPlane(mousePos, z, Matrix3D::MatrixIdentity());
+}
+
+Vertex2D ViewportPane::UnprojectToPlane(const ImVec2& mousePos, float z, const Matrix3D& viewToSpace) const
+{
+   // Intersect this pane's mouse ray, re-expressed in the target space, with the plane at the given Z of that space
    Vertex3Ds v3d, v3d2;
    if (!PickRay(mousePos, v3d, v3d2))
       return Vertex2D(0.f, 0.f);
+   v3d  = viewToSpace * v3d;
+   v3d2 = viewToSpace * v3d2;
    const float dz = v3d2.z - v3d.z;
    const float t = (fabsf(dz) > 1e-10f) ? (z - v3d.z) / dz : 0.f;
    return Vertex2D(v3d.x + t * (v3d2.x - v3d.x), v3d.y + t * (v3d2.y - v3d.y));
@@ -1980,7 +2081,7 @@ bool ViewportPane::HitTestEditCenter(const ImVec2& mousePos) const
 {
    LiveRenderContext ctx(m_editor.m_player, nullptr, m_viewType, m_shadeMode, false);
    SetupOverlay(&ctx, nullptr);
-   const ImVec2 pos = ctx.Project(m_editor.m_pointEditPart->GetEditCenter());
+   const ImVec2 pos = ctx.Project(PartSpaceToView(m_editor.m_pointEditPart->GetEditable()) * m_editor.m_pointEditPart->GetEditCenter());
    if (pos.x == FLT_MAX)
       return false;
    const float maxDist = 10.f * m_editor.m_liveUI.GetDPI();
@@ -1994,11 +2095,12 @@ DragPoint* ViewportPane::HitTestDragPoint(const ImVec2& mousePos) const
    LiveRenderContext ctx(m_editor.m_player, nullptr, m_viewType, m_shadeMode, false);
    SetupOverlay(&ctx, nullptr);
    const float maxDist = 10.f * m_editor.m_liveUI.GetDPI();
+   const Matrix3D toView = PartSpaceToView(m_editor.m_pointEditPart->GetEditable());
    DragPoint* best = nullptr;
    float bestDist = maxDist;
    for (const auto& point : m_editor.m_pointEditPart->GetDragPointCurve()->GetPoints())
    {
-      const ImVec2 pos = ctx.Project(Vertex3Ds(point->GetX(), point->GetY(), m_editor.m_pointEditPart->GetDragPointZ(point.get())));
+      const ImVec2 pos = ctx.Project(toView * Vertex3Ds(point->GetX(), point->GetY(), m_editor.m_pointEditPart->GetDragPointZ(point.get())));
       if (pos.x == FLT_MAX)
          continue;
       const float dx = pos.x - mousePos.x;
@@ -2024,9 +2126,16 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
       AdoptCameraFrom(other != this ? other : nullptr);
       if (m_editor.m_camSetupPending && m_editor.GetTargetViewport() == this && m_viewType == m_editor.m_camSetupPending->mode)
       {
-         m_perspectiveCam = m_editor.m_camSetupPending->persp;
-         m_shadeMode = m_editor.m_camSetupPending->shade;
-         m_predefinedView = m_editor.m_camSetupPending->predef;
+         // Through SetView / SetPerspectiveCam, which orient the camera adopted above and convert its distance between the projections
+         const EditorUI::CamSetup &setup = *m_editor.m_camSetupPending;
+         m_shadeMode = setup.shade;
+         if (setup.predef != PredefinedView::None && !setup.persp)
+            SetView(setup.predef);
+         else
+         {
+            SetPerspectiveCam(setup.persp);
+            m_predefinedView = setup.predef;
+         }
          m_editor.m_camSetupPending.reset();
          if (m_editor.m_fitPlayfieldCamera && m_imageRect.Height() > 0.f)
          {
@@ -2087,7 +2196,6 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
    const Matrix3D YAxis = Matrix3D::MatrixScale(1.f, -1.f, 1.f);
    if (m_viewType == ViewMode::PreviewCam)
    {
-      camOut->InitLayout();
       m_camView = RH2LH * camOut->GetMVP().GetView(0) * YAxis;
       m_camProj = YAxis * camOut->GetMVP().GetProj(0);
    }
@@ -2108,11 +2216,14 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
       }
       else
       {
-         constexpr float zNear = 0.5f;
-         constexpr float zFar = 50000.f;
+         // Ortho depth is linear, so a wide clip volume costs no depth precision: extend it
+         // symmetrically around the camera. The orbit camera sits only m_camDistance from its
+         // target, so a near plane at the camera clips scene parts behind it when zoomed in, and
+         // a too short far plane clips the far side when zoomed out
+         const float zExtent = max(50000.f, m_camDistance * 4.f);
          const float viewHeight = m_camDistance;
          const float viewWidth = viewHeight * camAspect;
-         m_camProj = Matrix3D::MatrixOrthoOffCenterRH(-viewWidth, viewWidth, -viewHeight, viewHeight, zNear, -zFar);
+         m_camProj = Matrix3D::MatrixOrthoOffCenterRH(-viewWidth, viewWidth, -viewHeight, viewHeight, zExtent, -zExtent);
       }
 
       // The pane's camera is pushed to the render view by Render3D (during the render pass)
@@ -2255,20 +2366,24 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
             snapPtr = snapValues;
          }
          // Rotate & scale pivot about the part's authored center, not its transform origin: the gizmo
-         // matrix is shifted so its origin sits at the center, the result is moved back afterwards
-         const Vertex3Ds gizmoPos = transform.GetOrthoNormalPos();
+         // matrix is shifted so its origin sits at the center, the result is moved back afterwards.
+         // The selection transform is expressed in the selection's reference space while the gizmo
+         // edits in the view's space: it is re-expressed there, and back on application
+         const Matrix3D selToView = PartSpaceToView(m_editor.m_pointEditPart != nullptr ? m_editor.m_pointEditPart->GetEditable() : m_editor.m_selection.GetPart()->GetEditable());
+         const Matrix3D invSelToView = Matrix3D::MatrixInverse(selToView);
+         const Vertex3Ds gizmoPos = (transform * selToView).GetOrthoNormalPos();
          Vertex3Ds gizmoCenter = gizmoPos;
          if (m_editor.m_selection.GetType() == Selection::S_EDITABLE && m_editor.m_selection.GetPart() != nullptr)
          {
             const Vertex2D partCenter = m_editor.m_selection.GetPart()->GetEditable()->GetCenter();
-            gizmoCenter = Vertex3Ds(partCenter.x, partCenter.y, gizmoPos.z);
+            gizmoCenter = selToView * Vertex3Ds(partCenter.x, partCenter.y, transform.GetOrthoNormalPos().z);
          }
-         Matrix3D gizmoTransform = Matrix3D::MatrixTranslate(gizmoCenter.x - gizmoPos.x, gizmoCenter.y - gizmoPos.y, gizmoCenter.z - gizmoPos.z) * transform;
+         Matrix3D gizmoTransform = Matrix3D::MatrixTranslate(gizmoCenter.x - gizmoPos.x, gizmoCenter.y - gizmoPos.y, gizmoCenter.z - gizmoPos.z) * transform * selToView;
          const Matrix3D prevGizmoTransform(gizmoTransform);
          ImGuizmo::Manipulate(camViewLH, (float*)(gizmoProj.m), gizmoOperation, m_gizmoMode, (float*)(gizmoTransform.m), nullptr, snapPtr);
          if (memcmp(gizmoTransform.m, prevGizmoTransform.m, 16 * sizeof(float)) != 0)
          {
-            transform = Matrix3D::MatrixTranslate(gizmoPos.x - gizmoCenter.x, gizmoPos.y - gizmoCenter.y, gizmoPos.z - gizmoCenter.z) * gizmoTransform;
+            transform = Matrix3D::MatrixTranslate(gizmoPos.x - gizmoCenter.x, gizmoPos.y - gizmoCenter.y, gizmoPos.z - gizmoCenter.z) * gizmoTransform * invSelToView;
             // Mark all selected parts for undo once per drag (m_editor.m_lastUndoId is reset when the gizmo is released)
             if (!m_gizmoDragActive && m_editor.m_table->m_liveBaseTable == nullptr)
             {
@@ -2337,10 +2452,14 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
       if (clipToPane && !m_editor.IsSaveInProgress())
       {
          const bool backdrop = m_viewType == ViewMode::DesktopBackdrop;
+         // Each part draws its markers in its own reference space while the pane's view keeps the
+         // space reference of the last recorded part: re-express them in the view's space so the
+         // markers land on the reference plane they belong to
          for (const auto& uiPart : m_editor.m_editables)
          {
             if (uiPart->GetEditable()->m_desktopBackdrop != backdrop)
                continue;
+            ctx.SetSpaceTransform(PartSpaceToView(uiPart->GetEditable()));
             uiPart->Render(ctx);
          }
          ctx.m_isSelected = true;
@@ -2349,16 +2468,20 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
             if (part->GetEditable()->m_desktopBackdrop != backdrop)
                continue;
             ctx.m_isActive = part == m_editor.m_selection.GetPart();
+            ctx.SetSpaceTransform(PartSpaceToView(part->GetEditable()));
             part->Render(ctx);
          }
          ctx.m_isActive = false;
          ctx.m_isSelected = false;
+         ctx.SetSpaceTransform(Matrix3D::MatrixIdentity());
       }
 
       // Measure mode: the click-drag line, with its length in the selected units at its middle
       if (m_measureMode && m_measureValid)
       {
+         ctx.SetSpaceTransform(PartSpaceToView(nullptr)); // The measure points are in playfield space
          const ImVec2 p0 = ctx.Project(m_measureFrom), p1 = ctx.Project(m_measureTo);
+         ctx.SetSpaceTransform(Matrix3D::MatrixIdentity());
          if (p0.x != FLT_MAX && p1.x != FLT_MAX)
          {
             const float d = sqrtf((m_measureTo.x - m_measureFrom.x) * (m_measureTo.x - m_measureFrom.x) + (m_measureTo.y - m_measureFrom.y) * (m_measureTo.y - m_measureFrom.y));
@@ -2381,14 +2504,16 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
 
       if (isSelectionTransformValid)
       {
-         const ImVec2 pos = ctx.Project(transform.GetOrthoNormalPos());
+         // The selection transform is expressed in the selection's reference space
+         const Matrix3D selToView = PartSpaceToView(m_editor.m_pointEditPart != nullptr ? m_editor.m_pointEditPart->GetEditable() : m_editor.m_selection.GetPart()->GetEditable());
+         const ImVec2 pos = ctx.Project(selToView * transform.GetOrthoNormalPos());
          overlayDrawList->AddCircleFilled(pos, 3.f * m_editor.m_liveUI.GetDPI(), IM_COL32(255, 255, 255, 255), 16);
       }
 
       // Modal transform op: rubber band from the pivot to the mouse, plus the constrained axes
       if (m_op.op != ImGuizmo::OPERATION(0))
       {
-         const ImVec2 pivotPx = ctx.Project(m_op.pivot);
+         const ImVec2 pivotPx = ctx.Project(m_op.toView * m_op.pivot);
          if (pivotPx.x != FLT_MAX)
          {
             static const ImU32 axisColors[3] = { IM_COL32(255, 90, 90, 220), IM_COL32(90, 220, 90, 220), IM_COL32(100, 140, 255, 220) };
@@ -2398,11 +2523,13 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
                if (!(m_op.axisMask & (1u << i)) || !m_op.constrained)
                   continue;
                const Vertex3Ds dir = OpAxisDir(i);
-               overlayDrawList->AddLine(ctx.Project(m_op.pivot - dir * axisLen), ctx.Project(m_op.pivot + dir * axisLen), axisColors[i], 1.5f * m_editor.m_liveUI.GetDPI());
+               overlayDrawList->AddLine(
+                  ctx.Project(m_op.toView * (m_op.pivot - dir * axisLen)), ctx.Project(m_op.toView * (m_op.pivot + dir * axisLen)), axisColors[i], 1.5f * m_editor.m_liveUI.GetDPI());
             }
             // The rubber band shows the live delta: from the start center to the center as moved so far
             const Vertex3Ds moved = m_op.pivot + OpAxisDir(0) * m_op.delta[0] + OpAxisDir(1) * m_op.delta[1] + OpAxisDir(2) * m_op.delta[2];
-            overlayDrawList->AddLine(pivotPx, m_op.op == ImGuizmo::TRANSLATE ? ctx.Project(moved) : ImGui::GetMousePos(), IM_COL32(255, 255, 255, 160), 1.5f * m_editor.m_liveUI.GetDPI());
+            overlayDrawList->AddLine(
+               pivotPx, m_op.op == ImGuizmo::TRANSLATE ? ctx.Project(m_op.toView * moved) : ImGui::GetMousePos(), IM_COL32(255, 255, 255, 160), 1.5f * m_editor.m_liveUI.GetDPI());
          }
       }
 
@@ -2418,9 +2545,10 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
       // In drag point edit mode, render the drag points of the edited part's curve (or its center point)
       if (m_editor.m_pointEditPart)
       {
+         const Matrix3D pointEditToView = PartSpaceToView(m_editor.m_pointEditPart->GetEditable());
          if (m_editor.m_pointEditCenter)
          {
-            const ImVec2 pos = ctx.Project(m_editor.m_pointEditPart->GetEditCenter());
+            const ImVec2 pos = ctx.Project(pointEditToView * m_editor.m_pointEditPart->GetEditCenter());
             if (pos.x != FLT_MAX)
             {
                const ImU32 color = m_editor.m_centerSelected ? IM_COL32(255, 128, 0, 255) : IM_COL32(80, 160, 255, 255);
@@ -2434,7 +2562,7 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
             const auto& points = m_editor.m_pointEditPart->GetDragPointCurve()->GetPoints();
             for (size_t i = 0; i < points.size(); i++)
             {
-               const ImVec2 pos = ctx.Project(Vertex3Ds(points[i]->GetX(), points[i]->GetY(), m_editor.m_pointEditPart->GetDragPointZ(points[i].get())));
+               const ImVec2 pos = ctx.Project(pointEditToView * Vertex3Ds(points[i]->GetX(), points[i]->GetY(), m_editor.m_pointEditPart->GetDragPointZ(points[i].get())));
                if (pos.x == FLT_MAX)
                   continue;
                const ImU32 color
@@ -2448,6 +2576,8 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
 
       if (m_editor.m_physOverlay == EditorUI::PhysicOverlay::All || (m_editor.m_physOverlay == EditorUI::PhysicOverlay::Selected && !m_editor.m_multiSel.empty()))
       {
+         // The game colliders are playfield-space data: re-express them in the view's space
+         ctx.SetSpaceTransform(Matrix3D::MatrixInverse(ViewSpaceTransform()));
          auto project = [ctx](Vertex3Ds v)
          {
             const ImVec2 pt = ctx.Project(v);
@@ -2457,7 +2587,8 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
          ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(255, 0, 0, 64));
          for (auto pho : m_editor.m_player->m_physics->GetHitObjects())
             if (pho != nullptr
-               && (m_editor.m_physOverlay == EditorUI::PhysicOverlay::All || (m_editor.m_physOverlay == EditorUI::PhysicOverlay::Selected && m_editor.IsEditableSelected(pho->m_editable))))
+               && (m_editor.IsEditableSelected(pho->m_editable)
+                  || (m_editor.m_physOverlay == EditorUI::PhysicOverlay::All && (pho->m_editable == nullptr || pho->m_editable->IsUIVisible(true)))))
                pho->DrawUI(project, overlayDrawList, true);
          ImGui::PopStyleColor(2);
       }
@@ -2555,7 +2686,7 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
          {
             const ImVec2 drag = ImGui::GetMouseDragDelta(ImGuiMouseButton_Middle);
             const float dragLen = sqrtf(drag.x * drag.x + drag.y * drag.y);
-            const ImVec2 pivotPx = Project(m_op.pivot);
+            const ImVec2 pivotPx = Project(m_op.toView * m_op.pivot);
             if (dragLen > 4.f && pivotPx.x != FLT_MAX)
             {
                // Dominant constraint axis: the context axis whose screen direction best matches the drag
@@ -2566,7 +2697,7 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
                {
                   if (!(ctxMask & (1u << i)))
                      continue;
-                  const ImVec2 axisPx = Project(m_op.pivot + OpAxisDir(i));
+                  const ImVec2 axisPx = Project(m_op.toView * (m_op.pivot + OpAxisDir(i)));
                   const ImVec2 axisDir(axisPx.x - pivotPx.x, axisPx.y - pivotPx.y);
                   const float len = sqrtf(axisDir.x * axisDir.x + axisDir.y * axisDir.y);
                   if (len < 1e-3f)
@@ -2656,7 +2787,7 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
                m_measureAxis = m_measureAxis == 1 ? -1 : 1;
             if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
             {
-               const Vertex2D p = UnprojectToPlane(ImGui::GetMousePos(), 0.f);
+               const Vertex2D p = UnprojectToPlane(ImGui::GetMousePos(), 0.f, Matrix3D::MatrixInverse(PartSpaceToView(nullptr)));
                m_measureTo = Vertex3Ds(m_measureAxis == 1 ? m_measureFrom.x : p.x, m_measureAxis == 0 ? m_measureFrom.y : p.y, 0.f);
                m_measureValid = true;
             }
@@ -2665,7 +2796,7 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
          }
          else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGuizmo::IsOver() && !m_viewGizmoHover)
          {
-            const Vertex2D p = UnprojectToPlane(ImGui::GetMousePos(), 0.f);
+            const Vertex2D p = UnprojectToPlane(ImGui::GetMousePos(), 0.f, Matrix3D::MatrixInverse(PartSpaceToView(nullptr)));
             m_measureFrom = m_measureTo = Vertex3Ds(p.x, p.y, 0.f);
             m_measureValid = false;
             m_measureAxis = -1;
@@ -2683,10 +2814,12 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
          }
          else if (m_editor.m_addPartType != eItemInvalid)
          {
-            // Add part mode: create the pending part at the picked point of the playfield XY plane
+            // Add part mode: create the pending part at the picked point of the XY plane of its group's reference space
+            // (the room floor for a room group), the desktop backdrop parts on the playfield plane
             const ItemTypeEnum type = m_editor.m_addPartType;
             m_editor.m_addPartType = eItemInvalid;
-            m_editor.CreatePart(type, UnprojectToPlane(m_boxSelectStart, 0.f));
+            const IEditable* const group = m_editor.IsBackdropEditMode() ? nullptr : m_editor.GetPartGroupForNewPart();
+            m_editor.CreatePart(type, UnprojectToPlane(m_boxSelectStart, 0.f, Matrix3D::MatrixInverse(PartSpaceToView(group))));
          }
          else if (m_editor.m_pointEditPart != nullptr && m_editor.m_pointEditCenter)
          {
@@ -2699,7 +2832,7 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
                   m_editor.m_centerSelected = true;
                m_editor.m_pointDragPending = m_editor.m_centerSelected && !m_editor.m_pointEditPart->GetEditable()->IsUILocked();
                m_editor.m_pointDragZ = m_editor.m_pointEditPart->GetEditCenter().z;
-               m_editor.m_pointDragPos = UnprojectToPlane(m_boxSelectStart, m_editor.m_pointDragZ);
+               m_editor.m_pointDragPos = UnprojectToPlane(m_boxSelectStart, m_editor.m_pointDragZ, Matrix3D::MatrixInverse(PartSpaceToView(m_editor.m_pointEditPart->GetEditable())));
             }
             else
                m_boxSelectActive = true;
@@ -2718,11 +2851,16 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
                }
                m_editor.m_pointDragPending = m_editor.IsPointSelected(hitPoint) && !hitPoint->m_uiLocked && !m_editor.m_pointEditPart->GetEditable()->IsUILocked();
                m_editor.m_pointDragZ = m_editor.m_pointEditPart->GetDragPointZ(hitPoint);
-               m_editor.m_pointDragPos = UnprojectToPlane(m_boxSelectStart, m_editor.m_pointDragZ);
+               m_editor.m_pointDragPos = UnprojectToPlane(m_boxSelectStart, m_editor.m_pointDragZ, Matrix3D::MatrixInverse(PartSpaceToView(m_editor.m_pointEditPart->GetEditable())));
             }
             else
                m_boxSelectActive = true;
          }
+      }
+      {
+         // Radius of a round wall being placed, on the plane and in the space its center was placed in (as add part mode above)
+         const IEditable* const group = m_editor.IsBackdropEditMode() ? nullptr : m_editor.GetPartGroupForNewPart();
+         CircleWallOp::Drag(m_editor, UnprojectToPlane(ImGui::GetMousePos(), 0.f, Matrix3D::MatrixInverse(PartSpaceToView(group))));
       }
       if (!modalMouse && m_boxSelectActive)
       {
@@ -2811,7 +2949,8 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
       {
          if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
          {
-            const Vertex2D pos = UnprojectToPlane(ImGui::GetMousePos(), m_editor.m_pointDragZ);
+            // Dragged in the plane at the drag Z of the edited part's reference space (the pane's view may render in another one)
+            const Vertex2D pos = UnprojectToPlane(ImGui::GetMousePos(), m_editor.m_pointDragZ, Matrix3D::MatrixInverse(PartSpaceToView(m_editor.m_pointEditPart->GetEditable())));
             const Vertex2D delta(pos.x - m_editor.m_pointDragPos.x, pos.y - m_editor.m_pointDragPos.y);
             if (m_editor.m_pointDragPending)
             {
@@ -3017,7 +3156,7 @@ void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
       else if (ImGui::IsKeyPressed(ImGuiKey_A) && io.KeyShift && !io.KeyCtrl && !io.KeyAlt)
       {
          // Add a drag point on the curve segment nearest to the mouse position
-         if (m_editor.m_pointEditPart && !m_editor.m_pointEditCenter && !io.WantCaptureMouse)
+         if (m_editor.m_pointEditPart && !m_editor.m_pointEditCenter && m_hovered) // Over the scene (WantCaptureMouse is always set over the pane window)
             m_editor.AddPointOnNearestSegment();
          else if (!m_editor.m_pointEditPart && !m_editor.IsInspectMode() && !m_editor.m_table->IsLocked())
          {
@@ -3145,7 +3284,7 @@ void ViewportPane::RenderViewGizmo(ImDrawList* const drawList)
       m_viewGizmoDragging = false;
       m_viewGizmoPressEnd = -1;
    }
-   if (m_viewType != ViewMode::EditorCam || !m_cameraValid || m_flyMode || m_view == nullptr || !m_view->m_renderScene)
+   if (m_viewType != ViewMode::EditorCam || !m_cameraValid || m_flyMode || m_view == nullptr || !m_view->IsRenderingScene())
       return;
 
    const ImGuiIO& io = ImGui::GetIO();
@@ -3272,7 +3411,9 @@ void ViewportPane::RenderViewGizmo(ImDrawList* const drawList)
 
 void ViewportPane::AppendStatusHints(vector<StatusHint>& hints) const
 {
-   if (m_op.op != ImGuizmo::OPERATION(0))
+   if (CircleWallOp::IsDragging())
+      hints = { { "Drag", "Set Radius" }, { "Release " ICON_LC_MOUSE_LEFT, "Confirm" } };
+   else if (m_op.op != ImGuizmo::OPERATION(0))
    {
       // Modal transform op: confirm / cancel, axis & plane constraints, numeric entry (Blender)
       hints = { { ICON_LC_MOUSE_LEFT " / Enter", "Confirm" }, { ICON_LC_MOUSE_RIGHT " / Esc", "Cancel" }, { "X Y Z", "Axis" }, { "Shift+X Y Z", "Plane" },
@@ -3298,7 +3439,11 @@ void ViewportPane::AppendStatusHints(vector<StatusHint>& hints) const
       if (m_editor.m_pointEditCenter)
          hints = { { ICON_LC_MOUSE_LEFT, "Select Center" }, { "Shift+" ICON_LC_MOUSE_LEFT, "Toggle" }, { "G", "Move" }, { "Tab", "Exit" } };
       else
-         hints = { { ICON_LC_MOUSE_LEFT, "Select Point" }, { "Shift+" ICON_LC_MOUSE_LEFT, "Toggle" }, { "G", "Move" }, { "Shift+A", "Add Point" }, { "Del", "Delete" }, { "Tab", "Exit" } };
+      {
+         hints = { { ICON_LC_MOUSE_LEFT, "Select Point" }, { "Shift+" ICON_LC_MOUSE_LEFT, "Toggle" }, { "G", "Move" }, { "Shift+A", "Add Point" }, { "Del", "Delete" } };
+         CurveEditOp::AppendStatusHints(m_editor, hints); // Curve tools (bevel,...) when usable on the selection
+         hints.push_back({ "Tab", "Exit" });
+      }
    }
    else if (m_viewType == ViewMode::PreviewCam)
       // A render preview shows the game view: the camera is not editable, only part picking is

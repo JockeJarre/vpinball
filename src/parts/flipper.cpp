@@ -139,16 +139,34 @@ void Flipper::SetDefaults(const bool fromMouseClick)
 
 void Flipper::SetDefaultPhysics(const bool fromMouseClick)
 {
-   LinkProp(m_d.m_scatter, Scatter);
-   LinkProp(m_d.m_strength, Strength);
-   LinkProp(m_d.m_torqueDamping, EOSTorque);
-   LinkProp(m_d.m_torqueDampingAngle, EOSTorqueAngle);
-   LinkProp(m_d.m_return, ReturnStrength);
-   LinkProp(m_d.m_mass, Mass);
-   LinkProp(m_d.m_elasticity, Elasticity);
-   LinkProp(m_d.m_elasticityFalloff, ElasticityFalloff);
-   LinkProp(m_d.m_friction, Friction);
-   LinkProp(m_d.m_rampUp, RampUp);
+   if (fromMouseClick)
+   {
+      LinkProp(m_d.m_scatter, Scatter);
+      LinkProp(m_d.m_strength, Strength);
+      LinkProp(m_d.m_torqueDamping, EOSTorque);
+      LinkProp(m_d.m_torqueDampingAngle, EOSTorqueAngle);
+      LinkProp(m_d.m_return, ReturnStrength);
+      LinkProp(m_d.m_mass, Mass);
+      LinkProp(m_d.m_elasticity, Elasticity);
+      LinkProp(m_d.m_elasticityFalloff, ElasticityFalloff);
+      LinkProp(m_d.m_friction, Friction);
+      LinkProp(m_d.m_rampUp, RampUp);
+   }
+   else
+   {
+      // Loading: the values of the fields an older file lacks (VP9 tables have no ramp up, EOS torque, falloff, friction or scatter), not
+      // the defaults of new flippers: these tables keep loading as before
+      m_d.m_scatter = 0.f;
+      m_d.m_strength = 2200.f;
+      m_d.m_torqueDamping = 0.75f;
+      m_d.m_torqueDampingAngle = 6.f;
+      m_d.m_return = 0.058f;
+      m_d.m_mass = 1.f;
+      m_d.m_elasticity = 0.8f;
+      m_d.m_elasticityFalloff = 0.43f;
+      m_d.m_friction = 0.6f;
+      m_d.m_rampUp = 3.f;
+   }
    m_d.m_OverridePhysics = 0;
    //m_d.m_angleEOS = 0;
 }
@@ -241,7 +259,7 @@ void Flipper::UpdatePhysicsSettings()
 
 void Flipper::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
    UpdatePhysicsSettings();
@@ -258,16 +276,21 @@ void Flipper::PhysicSetup(PhysicsEngine* physics, const bool isUI)
    // one circle inside the other has no tangent faces (NaN normals/inertia): lengthen just enough (i.e. for broken tables only)
    if (fabsf(baseRadius - endRadius) >= m_d.m_FlipperRadius)
       m_d.m_FlipperRadius = fabsf(baseRadius - endRadius) + 0.05f;
-   HitFlipper *const phf = new HitFlipper(m_d.m_Center, baseRadius, endRadius, max(m_d.m_FlipperRadius, 0.01f), ANGTORAD(m_d.m_StartAngle),
-      ANGTORAD(m_d.m_EndAngle), height, height + m_d.m_height, this, physics->GetPhysicProfile());
+   // The UI quadtree is a single quadtree in the playfield space: UI colliders bake the part's reference space transform
+   const Matrix3D uiSpace = isUI ? m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform : Matrix3D::MatrixIdentity();
+   const Vertex3Ds c0 = uiSpace * Vertex3Ds(m_d.m_Center.x, m_d.m_Center.y, height);
+   const Vertex3Ds c1 = uiSpace * Vertex3Ds(m_d.m_Center.x, m_d.m_Center.y, height + m_d.m_height);
+   HitFlipper *const phf = new HitFlipper(
+      Vertex2D(c0.x, c0.y), baseRadius, endRadius, max(m_d.m_FlipperRadius, 0.01f), ANGTORAD(m_d.m_StartAngle), ANGTORAD(m_d.m_EndAngle), c0.z, c1.z, this, physics->GetPhysicProfile());
    phf->m_flipperMover.m_enabled = m_d.m_enabled;
-   physics->AddCollider(phf, isUI);
+   AddHitObject(physics, phf, isUI);
    if (!isUI)
       m_phitflipper = phf;
 }
 
 void Flipper::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
+   ReleaseHitObjects(isUI);
    if (!isUI)
       m_phitflipper = nullptr;
 }
@@ -332,13 +355,16 @@ STDMETHODIMP Flipper::InterfaceSupportsErrorInfo(REFIID riid)
 
 STDMETHODIMP Flipper::RotateToEnd() // power stroke to hit ball, key/button down/pressed
 {
-   m_lastRotateTime = usec();
+   m_lastRotateTime = SDL_GetTicksNS() / 1000;
 
    if (m_phitflipper)
    {
       m_phitflipper->m_flipperMover.m_enableRotateEvent = 1;
       if (!m_phitflipper->m_flipperMover.m_solState)
+      {
          g_pplayer->m_pininput.PlayFlipperButtonRumble(); // The solenoid energizes: this is what a player feels in the cabinet, not the button
+         g_pplayer->m_pininput.OnFlipperRotateToEnd(m_name);
+      }
       m_phitflipper->m_flipperMover.SetSolenoidState(true);
    }
 
@@ -945,7 +971,13 @@ STDMETHODIMP Flipper::put_Mass(float newVal)
    if (m_phitflipper)
    {
       if (!(m_d.m_OverridePhysics || (m_ptable->m_overridePhysicsFlipper && m_ptable->m_overridePhysics)))
+      {
          m_phitflipper->m_flipperMover.SetMass(newVal);
+         // V10_9: also store it in m_d (as put_Strength does): UpdatePhysicsFromFlipper recomputes the inertia from it (e.g. on
+         // OverridePhysics written by the script), which would otherwise revert to the editor mass
+         if (m_phitflipper->m_flipperMover.GetPhysicProfile() == PhysicProfile::V10_9)
+            m_d.m_mass = newVal;
+      }
    }
    else
       m_d.m_mass = newVal;

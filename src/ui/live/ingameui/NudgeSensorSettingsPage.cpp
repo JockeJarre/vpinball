@@ -171,7 +171,7 @@ void NudgeSensorSettingsPage::Close(bool isBackwardAnimation)
 
 void NudgeSensorSettingsPage::AppendPlot()
 {
-   const float t = static_cast<float>((double)msec() / 1000.);
+   const float t = GetPlotTime();
    constexpr float g = 9.80665f;
 
    Vertex2D nudge = m_player->m_pininput.m_nudgeHandler->GetCabinetAcceleration();
@@ -192,20 +192,14 @@ void NudgeSensorSettingsPage::AppendPlot()
    }
 }
 
-void NudgeSensorSettingsPage::Render(float elapsed)
+void NudgeSensorSettingsPage::Update(float elapsedS)
 {
-   InGameUIPage::Render(elapsed);
+   InGameUIPage::Update(elapsedS);
 
    if (m_removed)
       return;
 
-   const ImGuiStyle& style = ImGui::GetStyle();
-   const ImVec2 winSize = ImVec2(GetWindowSize().x, 400.f);
-   const float plotHeight = (winSize.y - style.WindowPadding.y * 2.f - style.ItemSpacing.y) / 2.f;
-   const float plumbSize = plotHeight; //m_player->m_physics->IsPlumbSimulated() ? plotHeight : 0.f;
-   const float plotWidth = (winSize.x - style.WindowPadding.x * 2.f) - style.ItemSpacing.x - plumbSize;
-
-   if (const uint32_t ms = msec(); ms - m_resetTimestampMs > 2000)
+   if (const uint64_t ms = SDL_GetTicks(); ms - m_resetTimestampMs > 2000)
    {
       m_resetTimestampMs = ms;
       m_sensorAcqPeriod.x = 0;
@@ -249,10 +243,33 @@ void NudgeSensorSettingsPage::Render(float elapsed)
    }
 
    AppendPlot();
+}
+
+void NudgeSensorSettingsPage::CollectPanes(vector<InGameUIPane>& panes)
+{
+   InGameUIPage::CollectPanes(panes);
+
+   if (m_removed)
+      return;
+
+   InGameUIPane pane;
+   pane.id = "sensorPlots"s;
+   pane.measure = [](float availW, float availH) { return ImVec2(availW, 400.f); };
+   pane.render = [this](const ImVec4& rect) { RenderSensorPlots(rect); };
+   panes.push_back(std::move(pane));
+}
+
+void NudgeSensorSettingsPage::RenderSensorPlots(const ImVec4& rect)
+{
+   const ImGuiStyle& style = ImGui::GetStyle();
+   const ImVec2 winSize = ImVec2(rect.z, rect.w);
+   const float plotHeight = (winSize.y - style.WindowPadding.y * 2.f - style.ItemSpacing.y) / 2.f;
+   const float plumbSize = plotHeight; //m_player->m_physics->IsPlumbSimulated() ? plotHeight : 0.f;
+   const float plotWidth = (winSize.x - style.WindowPadding.x * 2.f) - style.ItemSpacing.x - plumbSize;
 
    constexpr ImGuiWindowFlags window_flags
       = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
-   ImGui::SetNextWindowPos(ImVec2(GetWindowPos().x, GetWindowPos().y - winSize.y - style.ItemSpacing.y));
+   ImGui::SetNextWindowPos(ImVec2(rect.x, rect.y));
    ImGui::SetNextWindowBgAlpha(0.666f);
    ImGui::SetNextWindowSize(winSize);
    ImGui::Begin("NudgeOverlay", nullptr, window_flags);
@@ -260,7 +277,7 @@ void NudgeSensorSettingsPage::Render(float elapsed)
 
    const auto& sensor = GetSensor();
 
-   ImGui::PushFont(nullptr, style.FontSizeBase * 0.5f); // Smaller font to keep graphics readable
+   ImGui::PushFont(nullptr, style.FontSizeBase); // Base font size for legible axis and legend text
    if (ImPlot::BeginPlot("##NudgeX", ImVec2(plotWidth, plotHeight), ImPlotFlags_None))
    {
       ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoTickLabels);
@@ -361,7 +378,7 @@ void NudgeSensorSettingsPage::Render(float elapsed)
       ImGui::PopStyleVar();
    }
 
-   ImGui::PushFont(nullptr, style.FontSizeBase * 0.5f); // Smaller font to keep graphics readable
+   ImGui::PushFont(nullptr, style.FontSizeBase); // Base font size for legible axis and legend text
    if (ImPlot::BeginPlot("##NudgeY", ImVec2(plotWidth, plotHeight), ImPlotFlags_None))
    {
       ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoTickLabels);
@@ -413,5 +430,4 @@ void NudgeSensorSettingsPage::Render(float elapsed)
    ImPlot::PopStyleColor();
    ImGui::End();
 }
-
 }

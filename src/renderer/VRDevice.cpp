@@ -2,7 +2,6 @@
 
 #include "core/stdafx.h"
 #include "VRDevice.h"
-#include "VRSpaces.h"
 
 #include "audio/AudioPlayer.h"
 #include "core/VPApp.h"
@@ -11,6 +10,7 @@
 #include "parts/primitive.h"
 #include "renderer/MeshBuffer.h"
 #include "renderer/IndexBuffer.h"
+#include "renderer/Renderer.h"
 #include "renderer/RenderTarget.h"
 #include "renderer/Sampler.h"
 #include "renderer/VertexBuffer.h"
@@ -33,9 +33,10 @@ extern marker_series series;
       #undef _near
    #endif
    #include "bx/math.h"
-   #include <map>
-   #include <vector>
-   #include <time.h>
+#include <cmath>
+#include <map>
+#include <vector>
+#include <time.h>
 
 static inline const char* GetXRErrorString(XrInstance xrInstance, XrResult result)
 {
@@ -118,12 +119,75 @@ inline static void XrPosef_ToMatrix3D(Matrix3D* result, const XrPosef* pose)
 #include "XRMetalBackend.h"
 #endif
 
+static XrApplicationInfo GetOpenXRApplicationInfo()
+{
+   XrApplicationInfo applicationInfo;
+   strncpy_s(applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "Visual Pinball X");
+   constexpr uint32_t ver = (VP_VERSION_MAJOR / 10) << 12 | (VP_VERSION_MAJOR % 10) << 8 | (VP_VERSION_MINOR) << 4 | VP_VERSION_REV; // e.g. 0x1090 for 10.9.0
+   applicationInfo.applicationVersion = ver;
+   strncpy_s(applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "");
+   applicationInfo.engineVersion = 0;
+   applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0); //XR_CURRENT_API_VERSION;
+   return applicationInfo;
+}
+
+// VRDevice is created before bgfx initialization (since it creates the graphic context expected by OpenXR), so bgfx::getRendererType() is not defined at this point.
+// Renderer is determined at compile time based on platform: D3D11 for Windows, Vulkan for Android.
+static bgfx::RendererType::Enum SelectOpenXRRendererType(const bool logVulkanFallback)
+{
+#if BX_PLATFORM_WINDOWS
+   const string gfxBackend = g_settingsService.GetActiveSettings().GetPlayer_GfxBackend();
+   if (gfxBackend == "Vulkan"sv)
+   {
+#ifdef _DEBUG
+      return bgfx::RendererType::Enum::Vulkan;
+#else
+      if (logVulkanFallback)
+         PLOGI << "Renderer backend enforced to Direct3D11 as Vulkan is still experimental and not enabled in release builds";
+      return bgfx::RendererType::Enum::Direct3D11;
+#endif
+   }
+   if (gfxBackend == "Direct3D12"sv)
+      return bgfx::RendererType::Enum::Direct3D12;
+   return bgfx::RendererType::Enum::Direct3D11; // Default to Direct3D 11
+#elif BX_PLATFORM_ANDROID || BX_PLATFORM_LINUX
+   return bgfx::RendererType::Enum::Vulkan;
+#elif BX_PLATFORM_OSX
+   return bgfx::RendererType::Enum::Metal;
+#else
+#error "Unsupported platform for OpenXR"
+#endif
+}
+
+static const char* GetOpenXRGraphicsExtension(const bgfx::RendererType::Enum rendererType)
+{
+   switch (rendererType)
+   {
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+   // According to https://github.khronos.org/OpenXR-Inventory/runtime_extension_support.html all runtimes that support XR_KHR_VULKAN_ENABLE_EXTENSION_NAME do support XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME
+   case bgfx::RendererType::Enum::Vulkan: return XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME;
+#endif
+#ifdef XR_USE_GRAPHICS_API_D3D11
+   case bgfx::RendererType::Enum::Direct3D11: return XR_KHR_D3D11_ENABLE_EXTENSION_NAME;
+#endif
+#ifdef XR_USE_GRAPHICS_API_D3D12
+   case bgfx::RendererType::Enum::Direct3D12: return XR_KHR_D3D12_ENABLE_EXTENSION_NAME;
+#endif
+#ifdef XR_USE_GRAPHICS_API_METAL
+   case bgfx::RendererType::Enum::Metal: return XR_KHR_METAL_ENABLE_EXTENSION_NAME;
+#endif
+   default: return nullptr;
+   }
+}
+
 #endif
 
 
 
 VRDevice::VRDevice(const Settings& settings)
 {
+   m_fullSceneAAFactor = Settings::GetPlayer_AAFactor_Property()->GetValid(settings.GetPlayer_AAFactor());
+
    // Room positioning (yaw and offset), part of the real world player setup to account for imprecise headset tracking calibration (global only)
    const Settings& appSettings = g_settingsService.GetAppSettings();
    m_roomYaw = appSettings.GetPlayerVR_RoomYaw();
@@ -144,17 +208,10 @@ VRDevice::VRDevice(const Settings& settings)
    m_controllerCabZOffset = appSettings.GetPlayerVR_ControllerCabZOffset();
    m_controllerCabWidthOffset = appSettings.GetPlayerVR_ControllerCabWidthOffset();
    m_seatedTilt = appSettings.GetPlayerVR_SeatedTilt();
-   m_lockFeetToGround = appSettings.GetPlayerVR_LockFeetToGround() && m_seatedTilt == 0.f;
 
    // Fill out an XrApplicationInfo structure detailing the names and OpenXR version.
    // The application/engine name and version are user-defined. These may help IHVs or runtimes.
-   XrApplicationInfo AI;
-   strncpy_s(AI.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "Visual Pinball X");
-   constexpr uint32_t ver = (VP_VERSION_MAJOR / 10) << 12 | (VP_VERSION_MAJOR % 10) << 8 | (VP_VERSION_MINOR) << 4 | VP_VERSION_REV; // e.g. 0x1081 for 10.8.1
-   AI.applicationVersion = ver;
-   strncpy_s(AI.engineName, XR_MAX_ENGINE_NAME_SIZE, "");
-   AI.engineVersion = 0;
-   AI.apiVersion = XR_MAKE_VERSION(1, 0, 0); //XR_CURRENT_API_VERSION;
+   const XrApplicationInfo AI = GetOpenXRApplicationInfo();
 
    // Get all the API Layers from the OpenXR runtime.
    uint32_t apiLayerCount = 0;
@@ -203,50 +260,9 @@ VRDevice::VRDevice(const Settings& settings)
          }
          return false;
       };
-      // VRDevice is created before bgfx initialization (since it creates the graphic context expected by OpenXR), so bgfx::getRendererType() is not defined at this point.
-      // Renderer is determined at compile time based on platform: D3D11 for Windows, Vulkan for Android.
-      #if BX_PLATFORM_WINDOWS
-         const string gfxBackend = g_settingsService.GetActiveSettings().GetPlayer_GfxBackend();
-         if (gfxBackend == "Vulkan"sv)
-         #ifdef _DEBUG
-            m_rendererType = bgfx::RendererType::Enum::Vulkan;
-         #else
-         {
-            PLOGI << "Renderer backend enforced to Direct3D11 as Vulkan is still experimental and not enabled in release builds";
-            m_rendererType = bgfx::RendererType::Enum::Direct3D11;
-         }
-         #endif
-         else if (gfxBackend == "Direct3D12"sv)
-            m_rendererType = bgfx::RendererType::Enum::Direct3D12;
-         else
-            m_rendererType = bgfx::RendererType::Enum::Direct3D11; // Default to Direct3D 11
-      #elif BX_PLATFORM_ANDROID || BX_PLATFORM_LINUX
-         m_rendererType = bgfx::RendererType::Enum::Vulkan;
-      #elif BX_PLATFORM_OSX
-         m_rendererType = bgfx::RendererType::Enum::Metal;
-      #else
-         #error "Unsupported platform for OpenXR"
-      #endif
-      bool hasGraphicBackend = false;
-      switch (m_rendererType)
-      {
-      #ifdef XR_USE_GRAPHICS_API_VULKAN
-         case bgfx::RendererType::Enum::Vulkan:
-            // According to https://github.khronos.org/OpenXR-Inventory/runtime_extension_support.html all runtimes that support XR_KHR_VULKAN_ENABLE_EXTENSION_NAME do support XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME
-            hasGraphicBackend = EnableExtensionIfSupported(XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
-            break;
-      #endif
-      #ifdef XR_USE_GRAPHICS_API_D3D11
-         case bgfx::RendererType::Enum::Direct3D11: hasGraphicBackend = EnableExtensionIfSupported(XR_KHR_D3D11_ENABLE_EXTENSION_NAME); break;
-      #endif
-      #ifdef XR_USE_GRAPHICS_API_D3D12
-         case bgfx::RendererType::Enum::Direct3D12: hasGraphicBackend = EnableExtensionIfSupported(XR_KHR_D3D12_ENABLE_EXTENSION_NAME); break;
-      #endif
-      #ifdef XR_USE_GRAPHICS_API_METAL
-         case bgfx::RendererType::Enum::Metal: hasGraphicBackend = EnableExtensionIfSupported(XR_KHR_METAL_ENABLE_EXTENSION_NAME); break;
-      #endif
-         default: break;
-         }
+      m_rendererType = SelectOpenXRRendererType(true);
+      const char* const graphicExtension = GetOpenXRGraphicsExtension(m_rendererType);
+      const bool hasGraphicBackend = graphicExtension != nullptr && EnableExtensionIfSupported(graphicExtension);
       assert(hasGraphicBackend);
       if (!hasGraphicBackend)
          return;
@@ -342,6 +358,10 @@ VRDevice::~VRDevice()
          OPENXR_CHECK(xrDestroySpace(m_leftControllerSpace), "Failed to destroy Left Controller Space.")
       if (m_rightControllerSpace != XR_NULL_HANDLE)
          OPENXR_CHECK(xrDestroySpace(m_rightControllerSpace), "Failed to destroy Right Controller Space.")
+      if (m_leftAimSpace != XR_NULL_HANDLE)
+         OPENXR_CHECK(xrDestroySpace(m_leftAimSpace), "Failed to destroy Left Aim Space.")
+      if (m_rightAimSpace != XR_NULL_HANDLE)
+         OPENXR_CHECK(xrDestroySpace(m_rightAimSpace), "Failed to destroy Right Aim Space.")
       // Destroy the reference XrSpace.
       if (m_referenceSpace != XR_NULL_HANDLE)
          OPENXR_CHECK(xrDestroySpace(m_referenceSpace), "Failed to destroy Space.")
@@ -579,27 +599,24 @@ void VRDevice::SetupHMD()
    assert(m_viewConfigurationViews[0].recommendedImageRectHeight == m_viewConfigurationViews[1].recommendedImageRectHeight);
    assert(m_viewConfigurationViews[0].recommendedSwapchainSampleCount == m_viewConfigurationViews[1].recommendedSwapchainSampleCount);
 
-   // Let the user choose the down/super sampling
-   const float resFactor = g_pplayer ? g_settingsService.GetActiveSettings().GetPlayerVR_ResFactor() : -1.f;
-   if (resFactor <= 0.1f || resFactor > 10.f)
-   {
-      m_eyeWidth = m_viewConfigurationViews[0].recommendedImageRectWidth;
-      m_eyeHeight = m_viewConfigurationViews[0].recommendedImageRectHeight;
-   }
-   else
-   {
-      m_eyeWidth = static_cast<unsigned int>((float)m_viewConfigurationViews[0].recommendedImageRectWidth * resFactor);
-      m_eyeHeight = static_cast<unsigned int>((float)m_viewConfigurationViews[0].recommendedImageRectHeight * resFactor);
-   }
+   // On PCVR, the swapchain is created at the runtime recommended resolution: super/down sampling is performed
+   // internally through the full scene anti aliasing factor (scaling the render buffers), with the final image
+   // resolved to the swapchain under VPX control. On the embedded Quest player, the compositor resamples the
+   // projection layer every frame anyway, so apply the factor to the swapchain instead and avoid VPX's resample pass.
+   // On Android, only the quest flavor initializes the OpenXR loader, so an Android XR session is the embedded Quest player.
+   const float swapchainScale = g_isAndroid ? m_fullSceneAAFactor : 1.f;
 
    // Limit to OpenXR declared limits
    const uint32_t maxWidth = std::min(m_viewConfigurationViews[0].maxImageRectWidth, m_systemProperties.graphicsProperties.maxSwapchainImageWidth);
    const uint32_t maxHeight = std::min(m_viewConfigurationViews[0].maxImageRectHeight, m_systemProperties.graphicsProperties.maxSwapchainImageHeight);
-   if (m_eyeWidth == 0 || m_eyeHeight == 0 || m_eyeWidth > maxWidth || m_eyeHeight > maxHeight)
+   const SwapchainImageSize swapchainSize
+      = SelectSwapchainImageSize(m_viewConfigurationViews[0].recommendedImageRectWidth, m_viewConfigurationViews[0].recommendedImageRectHeight, maxWidth, maxHeight, swapchainScale);
+   m_eyeWidth = swapchainSize.width;
+   m_eyeHeight = swapchainSize.height;
+   m_fullSceneAAAppliedToSwapchain = g_isAndroid && swapchainSize.isScaleApplied;
+   if (!swapchainSize.isScaleApplied)
    {
       PLOGI << "Requested resolution exceeds OpenXR swapchain limits, defaulting to headset recommended resolution";
-      m_eyeWidth = m_viewConfigurationViews[0].recommendedImageRectWidth;
-      m_eyeHeight = m_viewConfigurationViews[0].recommendedImageRectHeight;
    }
 
    PLOGI << "Headset recommended resolution: " << m_viewConfigurationViews[0].recommendedImageRectWidth << 'x' << m_viewConfigurationViews[0].recommendedImageRectHeight;
@@ -663,21 +680,15 @@ void VRDevice::ApplyDisplayRefreshRate()
    }
 }
 
-void VRDevice::CreateSession()
+void VRDevice::UpdateSceneSize()
 {
-   assert(m_xrInstance != XR_NULL_HANDLE);
-   assert(m_systemID != XR_NULL_SYSTEM_ID);
-   assert(m_session == XR_NULL_HANDLE);
-   assert(m_backend != nullptr);
-
-   m_visibilityMaskDirty = true;
-
    // Evaluate scene size to be able to define a good far plane
    // Adjust near/far plane for each projected bounding box
    vector<Vertex3Ds> bounds;
    bounds.reserve(16);
    Vertex3Ds sceneMin(FLT_MAX, FLT_MAX, FLT_MAX);
    Vertex3Ds sceneMax(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+   bool hasBounds = false;
    for (IEditable* editable : g_pplayer->m_ptable->GetParts())
    {
       bool prevVisibility;
@@ -699,9 +710,30 @@ void VRDevice::CreateSession()
          sceneMax.y = max(sceneMax.y, v.y);
          sceneMax.z = max(sceneMax.z, v.z);
       }
+      hasBounds |= !bounds.empty();
       bounds.clear();
    }
-   m_sceneSize = (sceneMax - sceneMin).Length();
+   m_sceneSize = hasBounds ? (sceneMax - sceneMin).Length() : 0.f;
+}
+
+void VRDevice::SetTable(const Settings& settings)
+{
+   m_tableOffset.y = settings.GetPlayerVR_TableOffsetY();
+   m_tableOffset.z = settings.GetPlayerVR_TableOffsetZ();
+   UpdateSceneSize();
+   m_worldDirty = true;
+}
+
+void VRDevice::CreateSession()
+{
+   assert(m_xrInstance != XR_NULL_HANDLE);
+   assert(m_systemID != XR_NULL_SYSTEM_ID);
+   assert(m_session == XR_NULL_HANDLE);
+   assert(m_backend != nullptr);
+
+   m_visibilityMaskDirty = true;
+
+   UpdateSceneSize();
 
    // Create an XrSessionCreateInfo structure.
    XrSessionCreateInfo sessionCI { XR_TYPE_SESSION_CREATE_INFO };
@@ -800,42 +832,11 @@ void VRDevice::CreateSession()
    }
    m_swapchainRenderTargets.resize(m_colorSwapchainInfo.imageViews.size() * m_depthSwapchainInfo.imageViews.size());
 
-   // Create a dedicated mono swapchain for the LiveUI, submitted as a view-locked quad composition layer. This avoids
-   // the compositor reprojection shaking the (head-locked) UI, as well as the fake stereo offset that made it unfocusable.
-   if (m_viewSpace != XR_NULL_HANDLE)
-   {
-      m_uiSwapchainInfo.backendFormat = m_backend->SelectColorSwapchainFormat(formats);
-      m_uiSwapchainInfo.width = m_eyeWidth;
-      m_uiSwapchainInfo.height = m_eyeHeight;
-      m_uiSwapchainInfo.arraySize = 1;
-
-      XrSwapchainCreateInfo swapchainCreateInfo { XR_TYPE_SWAPCHAIN_CREATE_INFO };
-      swapchainCreateInfo.arraySize = 1;
-      swapchainCreateInfo.format = m_uiSwapchainInfo.backendFormat;
-      swapchainCreateInfo.width = m_uiSwapchainInfo.width;
-      swapchainCreateInfo.height = m_uiSwapchainInfo.height;
-      swapchainCreateInfo.mipCount = 1;
-      swapchainCreateInfo.faceCount = 1;
-      swapchainCreateInfo.sampleCount = 1;
-      swapchainCreateInfo.createFlags = 0;
-      swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-      OPENXR_CHECK(xrCreateSwapchain(m_session, &swapchainCreateInfo, &m_uiSwapchainInfo.swapchain), "Failed to create UI Swapchain");
-      if (m_uiSwapchainInfo.swapchain != XR_NULL_HANDLE)
-      {
-         uint32_t swapchainImageCount;
-         OPENXR_CHECK(xrEnumerateSwapchainImages(m_uiSwapchainInfo.swapchain, 0, &swapchainImageCount, nullptr), "Failed to enumerate UI Swapchain Images.");
-         XrSwapchainImageBaseHeader* swapchainImages = m_backend->AllocateSwapchainImageData(m_uiSwapchainInfo.swapchain, SwapchainType::COLOR, swapchainImageCount);
-         OPENXR_CHECK(xrEnumerateSwapchainImages(m_uiSwapchainInfo.swapchain, swapchainImageCount, &swapchainImageCount, swapchainImages), "Failed to enumerate UI Swapchain Images.");
-         m_backend->CreateImageViews(m_uiSwapchainInfo);
-         m_uiRenderTargets.resize(m_uiSwapchainInfo.imageViews.size());
-         if (m_uiSwapchainInfo.imageViews.empty())
-         { // Image enumeration failed, release the swapchain and fallback to rendering the UI inside the projection layer
-            m_backend->FreeSwapchainImageData(m_uiSwapchainInfo.swapchain);
-            OPENXR_CHECK(xrDestroySwapchain(m_uiSwapchainInfo.swapchain), "Failed to destroy UI Swapchain");
-            m_uiSwapchainInfo.swapchain = XR_NULL_HANDLE;
-         }
-      }
-   }
+   // The LiveUI renders to a dedicated offscreen surface, drawn inside the scene as a world-space quad (created lazily
+   // in RenderFrame). 16:9 surface matching the desktop UI layout (the quad keeps the same ratio), sized from the eye
+   // resolution for text sharpness
+   m_uiSurfaceWidth = std::max(m_eyeWidth, 1280u);
+   m_uiSurfaceHeight = m_uiSurfaceWidth * 9u / 16u;
 
    auto inputHandler = std::make_unique<XRInputHandler>(g_pplayer->m_pininput, m_xrInstance, m_session);
    XrAction leftPoseAction = inputHandler->GetAction("/user/hand/left/input/grip/pose");
@@ -854,6 +855,23 @@ void VRDevice::CreateSession()
       actionSpaceInfo.poseInActionSpace = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
       OPENXR_CHECK(xrCreateActionSpace(m_session, &actionSpaceInfo, &m_rightControllerSpace), "Failed to create Right Controller Action Space.");
    }
+   // Aim poses drive the controller pointer against the view-locked UI quad layer
+   XrAction leftAimAction = inputHandler->GetAction("/user/hand/left/input/aim/pose");
+   if (leftAimAction != XR_NULL_HANDLE)
+   {
+      XrActionSpaceCreateInfo actionSpaceInfo { XR_TYPE_ACTION_SPACE_CREATE_INFO };
+      actionSpaceInfo.action = leftAimAction;
+      actionSpaceInfo.poseInActionSpace = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+      OPENXR_CHECK(xrCreateActionSpace(m_session, &actionSpaceInfo, &m_leftAimSpace), "Failed to create Left Controller Aim Space.");
+   }
+   XrAction rightAimAction = inputHandler->GetAction("/user/hand/right/input/aim/pose");
+   if (rightAimAction != XR_NULL_HANDLE)
+   {
+      XrActionSpaceCreateInfo actionSpaceInfo { XR_TYPE_ACTION_SPACE_CREATE_INFO };
+      actionSpaceInfo.action = rightAimAction;
+      actionSpaceInfo.poseInActionSpace = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+      OPENXR_CHECK(xrCreateActionSpace(m_session, &actionSpaceInfo, &m_rightAimSpace), "Failed to create Right Controller Aim Space.");
+   }
    m_xrInputHandler = inputHandler.get();
    g_pplayer->m_pininput.AddInputHandler(std::move(inputHandler));
 }
@@ -867,39 +885,31 @@ void VRDevice::ReleaseSession()
 
    // Destroy the swapchian render targets, and color/depth image views
    m_swapchainRenderTargets.clear();
-   m_uiRenderTarget = nullptr;
-   m_uiRenderTargets.clear();
    for (const auto& imageView : m_colorSwapchainInfo.imageViews)
       bgfx::destroy(imageView);
    for (const auto& imageView : m_depthSwapchainInfo.imageViews)
       bgfx::destroy(imageView);
-   for (const auto& imageView : m_uiSwapchainInfo.imageViews)
-      bgfx::destroy(imageView);
 
    // Process BGFX resource destruction before XR resource destruction
    bgfx::frame(BGFX_FRAME_FLUSH);
+   if (g_pplayer->m_renderer && g_pplayer->m_renderer->m_renderDevice)
+      g_pplayer->m_renderer->m_renderDevice->InvalidateUniformCache();
 
    // Free the Swapchain Image Data.
    if (m_colorSwapchainInfo.swapchain)
       m_backend->FreeSwapchainImageData(m_colorSwapchainInfo.swapchain);
    if (m_depthSwapchainInfo.swapchain)
       m_backend->FreeSwapchainImageData(m_depthSwapchainInfo.swapchain);
-   if (m_uiSwapchainInfo.swapchain)
-      m_backend->FreeSwapchainImageData(m_uiSwapchainInfo.swapchain);
 
    // Destroy the swapchains.
    if (m_colorSwapchainInfo.swapchain)
       OPENXR_CHECK(xrDestroySwapchain(m_colorSwapchainInfo.swapchain), "Failed to destroy Color Swapchain");
    if (m_depthSwapchainInfo.swapchain)
       OPENXR_CHECK(xrDestroySwapchain(m_depthSwapchainInfo.swapchain), "Failed to destroy Depth Swapchain");
-   if (m_uiSwapchainInfo.swapchain)
-      OPENXR_CHECK(xrDestroySwapchain(m_uiSwapchainInfo.swapchain), "Failed to destroy UI Swapchain");
    m_colorSwapchainInfo.swapchain = XR_NULL_HANDLE;
    m_colorSwapchainInfo.imageViews.clear();
    m_depthSwapchainInfo.swapchain = XR_NULL_HANDLE;
    m_depthSwapchainInfo.imageViews.clear();
-   m_uiSwapchainInfo.swapchain = XR_NULL_HANDLE;
-   m_uiSwapchainInfo.imageViews.clear();
 
    DiscardVisibilityMask();
 }
@@ -1094,6 +1104,341 @@ void VRDevice::UpdateVisibilityMask(RenderDevice* rd)
    }
 }
 
+XrPosef VRDevice::ComputeUILayerPose(const XrPosef& headPose)
+{
+   const bx::Quaternion measuredHeadRot = bx::normalize(bx::Quaternion { headPose.orientation.x, headPose.orientation.y, headPose.orientation.z, headPose.orientation.w });
+   const bx::Vec3 forward = bx::normalize(bx::mul(bx::Vec3 { 0.f, 0.f, -1.f }, measuredHeadRot));
+   const float horizontalLength = sqrtf(forward.x * forward.x + forward.z * forward.z);
+   const float yaw = horizontalLength > 1e-6f ? atan2f(-forward.x, -forward.z) : 0.f;
+   const bx::Quaternion headRot = bx::rotateY(yaw);
+   const bx::Vec3 headPos { headPose.position.x, headPose.position.y, headPose.position.z };
+   const float halfHeight = 0.5f * kUILayerHeight;
+   const bx::Quaternion tiltRot = bx::rotateX(-bx::toRad(kUILayerExtraTiltDeg));
+   const bx::Vec3 centerOffset = bx::add(bx::Vec3 { 0.f, -kUILayerBottomDrop, -kUILayerBottomDistance }, bx::mul(bx::Vec3 { 0.f, halfHeight, 0.f }, tiltRot));
+   const bx::Vec3 quadOffset = bx::mul(centerOffset, headRot);
+   const bx::Quaternion quadRot = bx::mul(headRot, tiltRot);
+   XrPosef pose;
+   pose.position = { headPos.x + quadOffset.x, headPos.y + quadOffset.y, headPos.z + quadOffset.z };
+   pose.orientation = { quadRot.x, quadRot.y, quadRot.z, quadRot.w };
+   return pose;
+}
+
+bool VRDevice::ComputeUILayerGeometryFromControllers(const XrVector3f& leftControllerPos, const XrVector3f& rightControllerPos, UILayerGeometry& geometry)
+{
+   const auto isFinite = [](const XrVector3f& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+   if (!isFinite(leftControllerPos) || !isFinite(rightControllerPos))
+      return false;
+
+   const float dx = rightControllerPos.x - leftControllerPos.x;
+   const float dz = rightControllerPos.z - leftControllerPos.z;
+   const float widthSq = dx * dx + dz * dz;
+   constexpr float minHorizontalSpanSquared = 1e-4f; // Reject degenerate geometry below roughly 1cm without imposing a user-visible size clamp
+   if (widthSq < minHorizontalSpanSquared)
+      return false;
+
+   UILayerGeometry result;
+   result.width = sqrtf(widthSq);
+   result.height = result.width * (kUILayerHeight / kUILayerWidth);
+   const float axisX = dx / result.width;
+   const float axisZ = dz / result.width;
+   const float yaw = atan2f(-axisZ, axisX);
+   const bx::Quaternion orientation = bx::rotateY(yaw);
+   result.pose.orientation = { orientation.x, orientation.y, orientation.z, orientation.w };
+
+   // The controller span defines the bottom edge direction and width. Place that edge slightly above the
+   // controllers and away from the viewer (the panel normal points back toward the viewer) so that the panel
+   // floats in front of the hands instead of intersecting them.
+   const bx::Vec3 panelNormal = bx::mul(bx::Vec3 { 0.f, 0.f, 1.f }, orientation);
+   const bx::Vec3 bottomCenter = bx::mad(panelNormal, -kUILayerControllerAwayDistance,
+      bx::Vec3 { 0.5f * (leftControllerPos.x + rightControllerPos.x), 0.5f * (leftControllerPos.y + rightControllerPos.y) + kUILayerControllerBottomLift,
+         0.5f * (leftControllerPos.z + rightControllerPos.z) });
+   result.pose.position = { bottomCenter.x, bottomCenter.y + 0.5f * result.height, bottomCenter.z };
+   geometry = result;
+   return true;
+}
+
+XrPosef VRDevice::TranslateUILayerPose(const XrPosef& pose, float rightMeters, float frontMeters, float upMeters)
+{
+   const bx::Quaternion rotation { pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w };
+   const bx::Vec3 xAxis = bx::mul(bx::Vec3 { 1.f, 0.f, 0.f }, rotation);
+   const bx::Vec3 yAxis = bx::mul(bx::Vec3 { 0.f, 1.f, 0.f }, rotation);
+   const bx::Vec3 normal = bx::mul(bx::Vec3 { 0.f, 0.f, 1.f }, rotation);
+   XrPosef translated = pose;
+   translated.position.x += xAxis.x * rightMeters + normal.x * frontMeters + yAxis.x * upMeters;
+   translated.position.y += xAxis.y * rightMeters + normal.y * frontMeters + yAxis.y * upMeters;
+   translated.position.z += xAxis.z * rightMeters + normal.z * frontMeters + yAxis.z * upMeters;
+   return translated;
+}
+
+// Resolves the pose of the UI quad (anchored in the tracking space while
+// interactive, head locked otherwise), converts its corners to scene
+// coordinates for in-scene rendering, and raycasts the controller aim poses
+// against it, filling m_uiPointer. Called on the render thread once the head
+// pose is located; the result is consumed on the logic thread for mouse
+// emulation and for rendering the pointer ray in the scene.
+void VRDevice::UpdateUIPointer(XrTime predictedDisplayTime, float vpuToWorldScale)
+{
+   // Filled locally then published at once on every exit path: the logic thread reads them concurrently (GetUIPointer, GetUIQuadScene)
+   UIPointer pointer;
+   Vertex3Ds quadScene[4] {};
+   bool quadSceneValid = false;
+   struct Publish
+   {
+      VRDevice* device;
+      UIPointer& pointer;
+      const Vertex3Ds (&quadScene)[4];
+      const bool& quadSceneValid;
+      ~Publish()
+      {
+         const std::lock_guard lock(device->m_uiPointerMutex);
+         device->m_uiPointer = pointer;
+         for (int i = 0; i < 4; i++)
+            device->m_uiQuadScene[i] = quadScene[i];
+         device->m_uiQuadSceneValid = quadSceneValid;
+      }
+   } publish { this, pointer, quadScene, quadSceneValid };
+
+   // Consume input-thread adjustment requests on every frame, including early-out frames, so that
+   // movements requested while the UI is being hidden do not leak into its next appearance
+   float pendingRightCm;
+   float pendingFrontCm;
+   float pendingUpCm;
+   {
+      const std::lock_guard lock(m_uiLayerAdjustmentMutex);
+      pendingRightCm = m_pendingUILayerOffsetRightCm;
+      pendingFrontCm = m_pendingUILayerOffsetFrontCm;
+      pendingUpCm = m_pendingUILayerOffsetUpCm;
+      m_pendingUILayerOffsetRightCm = 0.f;
+      m_pendingUILayerOffsetFrontCm = 0.f;
+      m_pendingUILayerOffsetUpCm = 0.f;
+   }
+   const bool uiLayerInteractive = m_uiLayerInteractive.load();
+   if (!m_showUILayer || m_viewSpace == XR_NULL_HANDLE || m_referenceSpace == XR_NULL_HANDLE)
+      return;
+
+   // Resolve where the quad would be if it followed the head yaw only: bottom edge in front of and below the viewer,
+   // upright with its horizontal edges parallel to the ground, without following the view pitch or roll.
+   const auto locateHeadLockedQuadPose = [this, predictedDisplayTime](XrPosef& pose)
+   {
+      XrSpaceLocation headLocation { XR_TYPE_SPACE_LOCATION };
+      if (xrLocateSpace(m_viewSpace, m_referenceSpace, predictedDisplayTime, &headLocation) != XR_SUCCESS
+         || (headLocation.locationFlags & (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+            != (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+         return false;
+      pose = ComputeUILayerPose(headLocation.pose);
+      return true;
+   };
+
+   if (!uiLayerInteractive)
+   {
+      m_uiLayerPoseValid = false;
+      m_uiLayerWidth = kUILayerWidth;
+      m_uiLayerHeight = kUILayerHeight;
+   }
+
+   // The UI quad is anchored in the tracking space when it becomes interactive: placed in
+   // front of the user's head on first show or recenter, then room locked except for explicit
+   // user repositioning (a fixed surface is far easier to point at than a head-locked one)
+   if (uiLayerInteractive && (m_uiLayerReanchor.exchange(false) || !m_uiLayerPoseValid))
+   {
+      m_uiLayerPoseValid = locateHeadLockedQuadPose(m_uiLayerPose);
+      if (m_uiLayerPoseValid)
+      {
+         m_uiLayerWidth = kUILayerWidth;
+         m_uiLayerHeight = kUILayerHeight;
+      }
+   }
+
+   // While controller positioning is active, it continuously owns the interactive panel geometry:
+   // the controller grip positions horizontally define its bottom edge direction and width, placed slightly
+   // above the controllers and away from the viewer, and it stays upright. Manual nudges are discarded in this mode, as they are for table positioning.
+   if (uiLayerInteractive && m_controllerRecenterEnabled.load())
+   {
+      const auto locateControllerPosition = [this, predictedDisplayTime](XrSpace space, XrVector3f& position)
+      {
+         if (space == XR_NULL_HANDLE)
+            return false;
+         XrSpaceLocation location { XR_TYPE_SPACE_LOCATION };
+         if (xrLocateSpace(space, m_referenceSpace, predictedDisplayTime, &location) != XR_SUCCESS || !(location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
+            return false;
+         position = location.pose.position;
+         return true;
+      };
+      XrVector3f leftControllerPos {};
+      XrVector3f rightControllerPos {};
+      UILayerGeometry controllerGeometry;
+      if (locateControllerPosition(m_leftControllerSpace, leftControllerPos) && locateControllerPosition(m_rightControllerSpace, rightControllerPos)
+         && ComputeUILayerGeometryFromControllers(leftControllerPos, rightControllerPos, controllerGeometry))
+      {
+         m_uiLayerPose = controllerGeometry.pose;
+         m_uiLayerWidth = controllerGeometry.width;
+         m_uiLayerHeight = controllerGeometry.height;
+         m_uiLayerPoseValid = true;
+      }
+   }
+   else if (uiLayerInteractive && m_uiLayerPoseValid && (pendingRightCm != 0.f || pendingFrontCm != 0.f || pendingUpCm != 0.f))
+   {
+      m_uiLayerPose = TranslateUILayerPose(m_uiLayerPose, pendingRightCm / 100.f, pendingFrontCm / 100.f, pendingUpCm / 100.f);
+   }
+
+   // Resolve the quad pose in reference space: room locked from the anchored pose while
+   // interactive, head locked (a fixed offset in front of the view) otherwise
+   XrPosef quadPose;
+   float quadWidth = kUILayerWidth;
+   float quadHeight = kUILayerHeight;
+   if (uiLayerInteractive && m_uiLayerPoseValid)
+   {
+      quadPose = m_uiLayerPose;
+      quadWidth = m_uiLayerWidth;
+      quadHeight = m_uiLayerHeight;
+   }
+   else if (!locateHeadLockedQuadPose(quadPose))
+   {
+      return;
+   }
+
+   // Quad frame in reference space (meters)
+   const bx::Quaternion quadRot { quadPose.orientation.x, quadPose.orientation.y, quadPose.orientation.z, quadPose.orientation.w };
+   const bx::Vec3 quadCenter { quadPose.position.x, quadPose.position.y, quadPose.position.z };
+   const bx::Vec3 quadXAxis = bx::mul(bx::Vec3 { 1.f, 0.f, 0.f }, quadRot);
+   const bx::Vec3 quadYAxis = bx::mul(bx::Vec3 { 0.f, 1.f, 0.f }, quadRot);
+   const bx::Vec3 quadNormal = bx::mul(bx::Vec3 { 0.f, 0.f, 1.f }, quadRot);
+
+   // Quad corners in scene coordinates (VPU) for drawing the UI draw list inside
+   // the stereo projection: reference-space meters to scene units through the
+   // playfield space transform inverse (same mapping as the pointer ray below)
+   const SceneLayout::SpaceTransform& space = g_pplayer->m_ptable->GetSceneLayout().GetSpaceTransform(VPX::SpaceReference::Playfield);
+   const Matrix3D refToScene = Matrix3D::MatrixScale(1.f / vpuToWorldScale) * Matrix3D::MatrixInverse(space.m_transform);
+   const bx::Vec3 corners[4] = { //
+      bx::mad(quadXAxis, -0.5f * quadWidth, bx::mad(quadYAxis, 0.5f * quadHeight, quadCenter)), // Top left
+      bx::mad(quadXAxis, 0.5f * quadWidth, bx::mad(quadYAxis, 0.5f * quadHeight, quadCenter)), // Top right
+      bx::mad(quadXAxis, -0.5f * quadWidth, bx::mad(quadYAxis, -0.5f * quadHeight, quadCenter)), // Bottom left
+      bx::mad(quadXAxis, 0.5f * quadWidth, bx::mad(quadYAxis, -0.5f * quadHeight, quadCenter))
+   }; // Bottom right
+   for (int i = 0; i < 4; i++)
+      quadScene[i] = refToScene * Vertex3Ds(corners[i].x, corners[i].y, corners[i].z);
+   quadSceneValid = true;
+
+   // The pointer raycast only runs while the UI is interactive (InGame UI opened and anchored)
+   if (!uiLayerInteractive || !m_uiLayerPoseValid)
+      return;
+
+   struct HandPointer
+   {
+      XrPosef pose {};
+      float hit[3] { 0.f, 0.f, 0.f };
+      float u = 0.f, v = 0.f;
+      bool valid = false;
+      bool onQuad = false;
+   };
+   const auto locateHand = [this, predictedDisplayTime, &quadCenter, &quadXAxis, &quadYAxis, &quadNormal, &quadWidth, &quadHeight](XrSpace space)
+   {
+      HandPointer hand;
+      if (space == XR_NULL_HANDLE)
+         return hand;
+      XrSpaceLocation location { XR_TYPE_SPACE_LOCATION };
+      if (xrLocateSpace(space, m_referenceSpace, predictedDisplayTime, &location) != XR_SUCCESS)
+         return hand;
+      if ((location.locationFlags & (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+         != (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+         return hand;
+      hand.pose = location.pose;
+      // The aim forward axis is -Z in the aim pose's local space
+      const bx::Vec3 dir
+         = bx::mul(bx::Vec3 { 0.f, 0.f, -1.f }, bx::Quaternion { location.pose.orientation.x, location.pose.orientation.y, location.pose.orientation.z, location.pose.orientation.w });
+      const float denom = bx::dot(dir, quadNormal);
+      if (denom >= -1e-5f)
+         return hand; // The ray does not head toward the quad plane (parallel or away)
+      const bx::Vec3 origin { location.pose.position.x, location.pose.position.y, location.pose.position.z };
+      const float t = bx::dot(bx::sub(quadCenter, origin), quadNormal) / denom;
+      if (t <= 0.f)
+         return hand; // The quad plane is behind the controller
+      const bx::Vec3 hit = bx::mad(dir, t, origin);
+      hand.hit[0] = hit.x;
+      hand.hit[1] = hit.y;
+      hand.hit[2] = hit.z;
+      const bx::Vec3 rel = bx::sub(hit, quadCenter);
+      hand.u = bx::dot(rel, quadXAxis) / quadWidth + 0.5f;
+      hand.v = 0.5f - bx::dot(rel, quadYAxis) / quadHeight;
+      hand.valid = true;
+      hand.onQuad = hand.u >= 0.f && hand.u <= 1.f && hand.v >= 0.f && hand.v <= 1.f;
+      return hand;
+   };
+
+   // Prefer a hand actually pointing at the quad, the right hand first otherwise
+   const HandPointer hands[2] = { locateHand(m_rightAimSpace), locateHand(m_leftAimSpace) };
+   const int hand = hands[0].onQuad ? 0 : hands[1].onQuad ? 1 : hands[0].valid ? 0 : hands[1].valid ? 1 : -1;
+   if (hand < 0)
+      return;
+
+   const HandPointer& p = hands[hand];
+   pointer.valid = true;
+   pointer.onQuad = p.onQuad;
+   pointer.origin[0] = p.pose.position.x;
+   pointer.origin[1] = p.pose.position.y;
+   pointer.origin[2] = p.pose.position.z;
+   memcpy(pointer.hit, p.hit, sizeof(p.hit));
+   pointer.u = p.u;
+   pointer.v = p.v;
+   pointer.hand = hand;
+
+   // Click: the trigger click where the runtime binds it, else the analog trigger value (e.g. Oculus Touch has no
+   // trigger/click), else the select click (khr/simple_controller)
+   if (m_xrInputHandler != nullptr)
+   {
+      const string handPath = hand == 0 ? "/user/hand/right/input/"s : "/user/hand/left/input/"s;
+      const auto getBool = [this, &handPath](const char* input, bool& value)
+      {
+         const XrAction action = m_xrInputHandler->GetAction(handPath + input);
+         if (action == XR_NULL_HANDLE)
+            return false;
+         const XrActionStateGetInfo getInfo { XR_TYPE_ACTION_STATE_GET_INFO, nullptr, action };
+         XrActionStateBoolean state { XR_TYPE_ACTION_STATE_BOOLEAN };
+         if (xrGetActionStateBoolean(m_session, &getInfo, &state) != XR_SUCCESS || !state.isActive)
+            return false;
+         value = state.currentState;
+         return true;
+      };
+      bool click = false;
+      if (!getBool("trigger/click", click))
+      {
+         const XrAction valueAction = m_xrInputHandler->GetAction(handPath + "trigger/value");
+         const XrActionStateGetInfo getInfo { XR_TYPE_ACTION_STATE_GET_INFO, nullptr, valueAction };
+         XrActionStateFloat state { XR_TYPE_ACTION_STATE_FLOAT };
+         if (valueAction != XR_NULL_HANDLE && xrGetActionStateFloat(m_session, &getInfo, &state) == XR_SUCCESS && state.isActive)
+            click = state.currentState > (m_uiPointerTriggerDown ? 0.35f : 0.55f); // Hysteresis against a flickering click
+         else
+            getBool("select/click", click);
+      }
+      pointer.click = click;
+   }
+   m_uiPointerTriggerDown = pointer.click;
+
+   // Convert the ray endpoints from reference-space meters to scene coordinates
+   // (VPU) for world-space rendering: reference VPU -> camera view units -> scene
+   // through the composed view inverse. The head pose cancels out (the pointer is
+   // anchored in the same tracking space as the eye views), leaving the inverse
+   // space transform applied to reference coordinates in VPU:
+   //   refToScene = scale(1/vpuToWorldScale) * eyeView * scale(1/spaceScale) * inv(composeView)
+   //            = scale(1/vpuToWorldScale) * inv(spaceTransform)
+   const Vertex3Ds sceneOrigin = refToScene * Vertex3Ds(p.pose.position.x, p.pose.position.y, p.pose.position.z);
+   const Vertex3Ds sceneHit = refToScene * Vertex3Ds(p.hit[0], p.hit[1], p.hit[2]);
+   // Head position in scene coordinates: midpoint of the two eyes' camera origins
+   float projScale;
+   const Matrix3D viewToScene = Matrix3D::MatrixInverse(SceneLayout::ComposeView(space, m_eyeView[0], projScale));
+   const Matrix3D viewToSceneRight = Matrix3D::MatrixInverse(SceneLayout::ComposeView(space, m_eyeView[1], projScale));
+   const Vertex3Ds headScene = (viewToScene * Vertex3Ds(0.f, 0.f, 0.f) + viewToSceneRight * Vertex3Ds(0.f, 0.f, 0.f)) * 0.5f;
+   pointer.sceneOrigin[0] = sceneOrigin.x;
+   pointer.sceneOrigin[1] = sceneOrigin.y;
+   pointer.sceneOrigin[2] = sceneOrigin.z;
+   pointer.sceneHit[0] = sceneHit.x;
+   pointer.sceneHit[1] = sceneHit.y;
+   pointer.sceneHit[2] = sceneHit.z;
+   pointer.headScene[0] = headScene.x;
+   pointer.headScene[1] = headScene.y;
+   pointer.headScene[2] = headScene.z;
+}
+
 void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarget* vrRenderTarget)>& submitFrame)
 {
    assert(m_session);
@@ -1127,7 +1472,8 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
    RenderLayerInfo renderLayerInfo;
    renderLayerInfo.predictedDisplayTime = frameState.predictedDisplayTime;
 
-   m_predictedDisplayTimestamp = static_cast<float>((double)usec() / 1000000.);
+   // Predicted display time (SDL_GetTicksNS time base): now, plus its distance measured on the clock the runtime converts it to
+   m_predictedDisplayTimestampNs = static_cast<int64_t>(SDL_GetTicksNS());
    #if BX_PLATFORM_WINDOWS
    if (m_xrConvertTimeToWin32PerformanceCounterKHR)
    {
@@ -1137,7 +1483,7 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
       QueryPerformanceCounter(&now);
       LARGE_INTEGER TimerFreq;
       QueryPerformanceFrequency(&TimerFreq);
-      m_predictedDisplayTimestamp += static_cast<float>(displayTime.QuadPart - now.QuadPart) / static_cast<float>(TimerFreq.QuadPart);
+      m_predictedDisplayTimestampNs += static_cast<int64_t>(static_cast<double>(displayTime.QuadPart - now.QuadPart) * 1000000000. / static_cast<double>(TimerFreq.QuadPart));
    }
    #elif BX_PLATFORM_ANDROID || BX_PLATFORM_LINUX || BX_PLATFORM_OSX
    if (m_xrConvertTimeToTimespecTimeKHR)
@@ -1149,7 +1495,7 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
       time_t sec_diff = displayTime.tv_sec - now.tv_sec;
       long long nsec_diff = displayTime.tv_nsec - now.tv_nsec;
       int64_t total_nsec = sec_diff * 1000000000LL + nsec_diff;
-      m_predictedDisplayTimestamp += (float)(static_cast<double>(total_nsec) / 1000000000.0);
+      m_predictedDisplayTimestampNs += total_nsec;
    }
    #endif
 
@@ -1177,26 +1523,23 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
       }
       if (rendered)
       {
-         // The steps that leads to the matrix stack implemented below are the followings, with first matrix being view, 
-         // second being projection, i.e. notation is (view) * (projection):
-         // - What would be right: (sceneScale * sceneBasis * VPUToWorldScale * viewOffset * view[eye]) * (projection[eye])
-         // - Single view matrix:  (sceneScale * sceneBasis * VPUToWorldScale * viewOffset * medianView) * (inv(medianView) * view[eye] * projection[eye])
-         //                        (sceneScale * sceneBasis * viewOffsetInVPU * medianViewInVPU) * (inv(medianViewInVPU) * VPUToWorldScale * view[eye] * projection[eye])
-         // - Orthonormal shading: (sceneBasis * viewOffsetInVPU * medianViewInVPU) * (inv(sceneBasis * viewOffsetInVPU * medianViewInVPU) * sceneScale * sceneBasis * viewOffsetInVPU * VPUToWorldScale * view[eye] * projection[eye])
-         // - Therefore, we define:
-         //   . pfWorld = sceneBasis * viewOffsetInVPU (= m_spaces[SR_PLAYFIELD].m_toWorld)
-         //   . m_pfMatView = pfWorld * medianViewInVPU
-         //   . m_pfMatProj[eye] = inv(m_pfMatView) * sceneScale * pfWorld * VPUToWorldScale * view[eye] * projection[eye]
-         // TODO Note that this is not the way it should be done: shading should use each eye view matrix, leading to slightly different shading per eye
+         // Each reference space's view/projection pair is composed in RenderView::SetupSpaceViews
+         // from this frame's head pose and the scene layout's space transforms (see SceneLayout):
+         // the space transform is folded into the view with its uniform scale compensated into the
+         // projection so that the view stays orthonormal for shading:
+         //   view = spaceToScene * eyeView * inv(spaceScale), proj = spaceScale * eyeProj
+         // We only keep here the camera part: the per-eye head pose (in VPU) and the base projection
+         // (which converts VPU view space to meters before projecting).
          constexpr float vpuToWorldScale = static_cast<float>(0.0254 * 1.0625 / 50.); // VPU to meters
          constexpr float zNear = 0.1f; // 10cm in front of player
          const float zFar = max(5.f, m_sceneSize * vpuToWorldScale); // This could be fairly optimized for better accuracy (as well as use an optimized depth buffer for rendering)
 
-         // Continuous space positioning based on controller pose (for setup where controllers can be placed along a VR cabinet and used for XR play)
+         // Continuous table positioning based on controller pose (for setup where controllers can be placed along a VR cabinet and used for XR play)
          // The controllers physically define the lockbar: they adjust the room positioning (offset and yaw), and when a
          // custom lockbar width is defined, the distance between them also sets the lockbar width. The lockbar height
-         // stays a user setting or table authored data.
-         if (m_controllerRecenterEnabled)
+         // stays a user setting or table authored data. While an interactive UI panel is shown, the same mode positions
+         // the panel instead (see UpdateUIPointer) and must not move the room.
+         if (m_controllerRecenterEnabled.load() && !m_uiLayerInteractive.load())
          {
             bool leftControllerActive = false;
             XrSpaceLocation leftSpaceLocation { XR_TYPE_SPACE_LOCATION };
@@ -1227,8 +1570,8 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
                   m_lockbarWidthMeasured = true;
                }
 
-               // Compute the effective lockbar scale here rather than relying on m_cabinetScale,
-               // which is only updated when the space transforms are recomputed later in the frame
+               // Compute the effective lockbar scale here rather than relying on the scene layout's
+               // cabinet scale, which is only updated when the layout is recomputed later in the frame
                const float tableWidth = VPUTOCM(table->m_right - table->m_left) + 2.25f * 2.54f;
                const float cabinetScale = m_overrideLockbarWidth ? clamp(m_customLockbarWidth / tableWidth, 0.1f, 2.0f) : 1.f;
                const float c = cosf(lockbarAngle);
@@ -1274,30 +1617,26 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
             m_worldDirty = true;
          }
 
-         // Prepare the view/projection matrices for the 4 space references we use:
+         // Prepare the view/projection matrices for the 2 space references we use:
          // - Room is the VR room, offseted and rotated to the table orientation (rotation around vertical axis)
-         // - Cabinet feet is the same as the room with cabinet scaling applied (to match lockbar width)
-         // - Cabinet is the same as the cabinet feet but also applying depth offset (to match lockbar height)
-         // - Playfield is the main space reference where the simulation happens (only one to support physics), relative to the cabinet, with inclination and table coordinate system
+         // - Playfield is the main space reference where the simulation happens (only one to support physics):
+         //   the whole anchored assembly (cabinet and feet included) with scaling, height adjustment, inclination and table coordinate system
 
          // playfield is inclined at a fixed slope that should be defined with the table (it corresponds to the cabinet design),
          // then player adjust the play angle by adjusting the feet casters, so the whole cab rotates.
-         const PinTable* const table = g_pplayer->m_ptable;
+         PinTable* const table = g_pplayer->m_ptable;
          if (const float liveSlope = table->GetPlayfieldSlope(); m_worldDirty || m_slope != liveSlope)
          {
             m_worldDirty = false;
             m_slope = liveSlope;
 
-            VRTableGeometry geometry;
+            SceneLayout::TableGeometry geometry;
             geometry.playfieldWidth = table->m_right - table->m_left;
             geometry.playfieldDepth = table->m_bottom - table->m_top;
             geometry.groundToLockbarHeight = table->m_groundToLockbarHeight;
             geometry.glassBottomHeight = table->m_glassBottomHeight;
-            geometry.angleTiltMin = table->m_angletiltMin;
-            geometry.angleTiltMax = table->m_angletiltMax;
-            geometry.difficulty = table->m_difficulty;
 
-            VRSpaceSetup setup;
+            SceneLayout::Setup setup;
             setup.roomOffset = m_roomOffset;
             setup.roomYaw = m_roomYaw;
             setup.tableOffset = m_tableOffset;
@@ -1305,44 +1644,29 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
             setup.overrideLockbarHeight = m_overrideLockbarHeight;
             setup.customLockbarWidth = m_customLockbarWidth;
             setup.customLockbarHeight = m_customLockbarHeight;
-            setup.lockFeetToGround = m_lockFeetToGround;
             setup.seatedTilt = m_seatedTilt;
             setup.liveSlope = liveSlope;
 
-            const VRSpaces spaces = ComputeVRSpaces(setup, geometry);
-            m_cabinetScale = spaces.cabinetScale;
-            m_spaces[static_cast<int>(PartGroupData::SpaceReference::SR_PLAYFIELD)].m_toWorld = spaces.playfield;
-            m_spaces[static_cast<int>(PartGroupData::SpaceReference::SR_CABINET)].m_toWorld = spaces.cabinet;
-            m_spaces[static_cast<int>(PartGroupData::SpaceReference::SR_CABINET_FEET)].m_toWorld = spaces.cabinetFeet;
-            m_spaces[static_cast<int>(PartGroupData::SpaceReference::SR_ROOM)].m_toWorld = spaces.room;
+            table->GetSceneLayout().Update(geometry, setup);
          }
 
-         // As we only have one view matrix for shading, each eye view is integrated in the projection matrix, by reverting the 'shading' view matrix then
-         // applying the eye view matrix, we also apply scale in the projection matrix as it would break shading otherwise (it needs an orthonormal view matrix)
+         // The per-eye head pose is expressed in VPU (the units the scene layout transforms use),
+         // the base projection is fed VPU coordinates so it converts them to meters before projecting
 
          const Matrix3D vpuScale = Matrix3D::MatrixScale(vpuToWorldScale);
          const Matrix3D invVpuScale = Matrix3D::MatrixScale(1.f / vpuToWorldScale);
-         const Matrix3D sceneScale = Matrix3D::MatrixScale(m_cabinetScale);
-         const Matrix3D invSceneScale = Matrix3D::MatrixScale(1.f / m_cabinetScale);
 
          for (unsigned int eye = 0; eye < 2; eye++)
          {
             Matrix3D view;
             XrPosef_ToMatrix3D(&view, &views[eye].pose);
-            view = vpuScale * view * invVpuScale;
+            m_eyeView[eye] = vpuScale * view * invVpuScale;
             m_nextProj[eye].SetPerspectiveFovRH(views[eye].fov.angleLeft, views[eye].fov.angleRight, views[eye].fov.angleDown, views[eye].fov.angleUp, zNear, zFar);
-
-            // View is per eye, must be orthonormal (so every scale must be compensated)
-            const Matrix3D viewInvSceneScale = view * invSceneScale;
-            using enum PartGroupData::SpaceReference;
-            m_spaces[static_cast<int>(SR_PLAYFIELD)].m_view[eye] = m_spaces[static_cast<int>(SR_PLAYFIELD)].m_toWorld * viewInvSceneScale;
-            m_spaces[static_cast<int>(SR_CABINET)].m_view[eye] = m_spaces[static_cast<int>(SR_CABINET)].m_toWorld * viewInvSceneScale;
-            m_spaces[static_cast<int>(SR_CABINET_FEET)].m_view[eye] = m_spaces[static_cast<int>(SR_CABINET_FEET)].m_toWorld * viewInvSceneScale;
-            m_spaces[static_cast<int>(SR_ROOM)].m_view[eye] = m_spaces[static_cast<int>(SR_ROOM)].m_toWorld * view;
-
-            m_roomProj[eye] = vpuScale * m_nextProj[eye];
-            m_sceneProj[eye] = sceneScale * m_roomProj[eye];
+            m_eyeProj[eye] = vpuScale * m_nextProj[eye];
          }
+
+         // Controller pointer raycast against the view-locked UI quad layer (for LiveUI mouse emulation)
+         UpdateUIPointer(renderLayerInfo.predictedDisplayTime, vpuToWorldScale);
 
          // Feed the head tracked pose to the spatial audio listener (in table space, VPU),
          // only when the located views carry a valid pose (tracking loss would feed garbage)
@@ -1350,10 +1674,11 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
             == (XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT);
          if (headPoseValid && g_pplayer->m_audioPlayer)
          {
-            // m_view maps table space to view space: its inverse maps the camera pose to table space
-            const Matrix3D headPose = Matrix3D::MatrixInverse(m_spaces[static_cast<int>(PartGroupData::SpaceReference::SR_PLAYFIELD)].m_view[0]);
-            const Matrix3D rightEyePose
-               = m_viewConfigurationViews.size() > 1 ? Matrix3D::MatrixInverse(m_spaces[static_cast<int>(PartGroupData::SpaceReference::SR_PLAYFIELD)].m_view[1]) : headPose;
+            // The playfield view maps table space to view space: its inverse maps the camera pose to table space
+            float projScale;
+            const SceneLayout::SpaceTransform& playfieldSpace = table->GetSceneLayout().GetSpaceTransform(VPX::SpaceReference::Playfield);
+            const Matrix3D headPose = Matrix3D::MatrixInverse(SceneLayout::ComposeView(playfieldSpace, m_eyeView[0], projScale));
+            const Matrix3D rightEyePose = m_viewConfigurationViews.size() > 1 ? Matrix3D::MatrixInverse(SceneLayout::ComposeView(playfieldSpace, m_eyeView[1], projScale)) : headPose;
             const float posX = 0.5f * (headPose.m[3][0] + rightEyePose.m[3][0]);
             const float posY = 0.5f * (headPose.m[3][1] + rightEyePose.m[3][1]);
             const float posZ = 0.5f * (headPose.m[3][2] + rightEyePose.m[3][2]);
@@ -1402,19 +1727,14 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
          // Acquire and wait for an image from the swapchains (the timeout is infinite)
          uint32_t colorImageIndex = 0;
          uint32_t depthImageIndex = 0;
-         uint32_t uiImageIndex = 0;
          constexpr XrSwapchainImageAcquireInfo acquireInfo { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr };
          OPENXR_CHECK(xrAcquireSwapchainImage(m_colorSwapchainInfo.swapchain, &acquireInfo, &colorImageIndex), "Failed to acquire Image from the Color Swapchian");
          OPENXR_CHECK(xrAcquireSwapchainImage(m_depthSwapchainInfo.swapchain, &acquireInfo, &depthImageIndex), "Failed to acquire Image from the Depth Swapchian");
-         if (m_uiSwapchainInfo.swapchain != XR_NULL_HANDLE)
-            OPENXR_CHECK(xrAcquireSwapchainImage(m_uiSwapchainInfo.swapchain, &acquireInfo, &uiImageIndex), "Failed to acquire Image from the UI Swapchain");
 
          XrSwapchainImageWaitInfo waitInfo = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
          waitInfo.timeout = XR_INFINITE_DURATION;
          OPENXR_CHECK(xrWaitSwapchainImage(m_colorSwapchainInfo.swapchain, &waitInfo), "Failed to wait for Image from the Color Swapchain");
          OPENXR_CHECK(xrWaitSwapchainImage(m_depthSwapchainInfo.swapchain, &waitInfo), "Failed to wait for Image from the Depth Swapchain");
-         if (m_uiSwapchainInfo.swapchain != XR_NULL_HANDLE)
-            OPENXR_CHECK(xrWaitSwapchainImage(m_uiSwapchainInfo.swapchain, &waitInfo), "Failed to wait for Image from the UI Swapchain");
 
          // Use the full range of recommended image size to achieve optimum resolution
          const XrRect2Di imageRect = { { 0, 0 }, { (int32_t)m_colorSwapchainInfo.width, (int32_t)m_colorSwapchainInfo.height } };
@@ -1462,25 +1782,6 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
             vrRenderTarget = m_swapchainRenderTargets[colorImageIndex + depthImageIndex * m_colorSwapchainInfo.imageViews.size()].get();
          }
 
-         // Wrap the acquired UI swapchain image as a render target. This must be done before submitFrame since the
-         // submitted frame is recorded by the logic thread which reads GetUIRenderTarget() once unblocked.
-         if (m_uiSwapchainInfo.swapchain != XR_NULL_HANDLE)
-         {
-            RenderTarget* uiRenderTarget = m_uiRenderTargets[uiImageIndex].get();
-            if (uiRenderTarget == nullptr)
-            {
-               bgfx::Attachment uiAttachment;
-               uiAttachment.init(m_uiSwapchainInfo.imageViews[uiImageIndex], bgfx::Access::Write, 0, 1, 0, BGFX_ATTACHMENT_NONE);
-               const bgfx::FrameBufferHandle fbh = bgfx::createFrameBuffer(1, &uiAttachment);
-               bgfx::TextureHandle depthHandle = BGFX_INVALID_HANDLE;
-               m_uiRenderTargets[uiImageIndex] = std::make_unique<RenderTarget>(rd, SurfaceType::RT_DEFAULT, fbh, uiAttachment.handle, m_uiSwapchainInfo.format, 
-                  depthHandle, bgfx::TextureFormat::Enum::Unknown, std::format("VRUILayer [{}]", uiImageIndex), m_uiSwapchainInfo.width, m_uiSwapchainInfo.height,
-                  colorFormat::RGBA);
-               uiRenderTarget = m_uiRenderTargets[uiImageIndex].get();
-            }
-            m_uiRenderTarget = uiRenderTarget;
-         }
-
          submitFrame(vrRenderTarget);
 
          // Fill out the XrCompositionLayerProjection structure for usage with xrEndFrame().
@@ -1493,11 +1794,6 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
          constexpr XrSwapchainImageReleaseInfo releaseInfo { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
          OPENXR_CHECK(xrReleaseSwapchainImage(m_colorSwapchainInfo.swapchain, &releaseInfo), "Failed to release Image back to the Color Swapchain");
          OPENXR_CHECK(xrReleaseSwapchainImage(m_depthSwapchainInfo.swapchain, &releaseInfo), "Failed to release Image back to the Depth Swapchain");
-         if (m_uiSwapchainInfo.swapchain != XR_NULL_HANDLE)
-         {
-            m_uiRenderTarget = nullptr;
-            OPENXR_CHECK(xrReleaseSwapchainImage(m_uiSwapchainInfo.swapchain, &releaseInfo), "Failed to release Image back to the UI Swapchain");
-         }
 
          // Add passthrough layer first (background)
          if (m_passthroughEnabled && m_passthroughLayer != XR_NULL_HANDLE)
@@ -1510,23 +1806,10 @@ void VRDevice::RenderFrame(RenderDevice* rd, const std::function<void(RenderTarg
 
          renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&renderLayerInfo.layerProjection));
 
-         // Submit the LiveUI as a separate view-locked quad layer on top of the scene. Rendering the UI inside the
-         // projection layer made it shake since a head locked overlay was reprojected as world locked geometry, and the
-         // fake stereo offset applied per eye made it appear unfocused.
-         if (m_uiSwapchainInfo.swapchain != XR_NULL_HANDLE && m_showUILayer)
-         {
-            constexpr float uiDistance = 0.5f; // meter in front of the player
-            const float uiHeight = static_cast<float>(m_uiSwapchainInfo.height) / static_cast<float>(m_uiSwapchainInfo.width);
-            renderLayerInfo.layerQuad.layerFlags= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT | XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT;
-            renderLayerInfo.layerQuad.space = m_viewSpace;
-            renderLayerInfo.layerQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            renderLayerInfo.layerQuad.subImage.swapchain = m_uiSwapchainInfo.swapchain;
-            renderLayerInfo.layerQuad.subImage.imageRect = { { 0, 0 }, { (int32_t)m_uiSwapchainInfo.width, (int32_t)m_uiSwapchainInfo.height } };
-            renderLayerInfo.layerQuad.subImage.imageArrayIndex = 0;
-            renderLayerInfo.layerQuad.pose = { { 0.f, 0.f, 0.f, 1.f }, { 0.f, -0.05f * uiHeight, -uiDistance } };
-            renderLayerInfo.layerQuad.size = { 1.f, uiHeight };
-            renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&renderLayerInfo.layerQuad));
-         }
+         // The LiveUI draw list is executed inside the projection layer as world-space geometry on the quad
+         // whose scene-space corners UpdateUIPointer computes (see RenderView / RenderUIScene). This goes
+         // through the same color keying as the scene (mixed reality keying does not apply to composited
+         // layers) and avoids the anchoring/sRGB issues of a dedicated composition layer.
       }
    }
 
@@ -1552,30 +1835,37 @@ void VRDevice::OffsetRoom(float dx, float dy, float dz)
    m_worldDirty = true;
 }
 
-void VRDevice::UpdateVRPosition(PartGroupData::SpaceReference spaceRef, ModelViewProj& mvp)
-{
-   using enum PartGroupData::SpaceReference;
-
-   const int spaceIdx = static_cast<int>(spaceRef);
-   if (spaceIdx < static_cast<int>(SR_PLAYFIELD) || spaceIdx > static_cast<int>(SR_ROOM))
-   {
-      assert(false);
-      return;
-   }
-   const Viewpoint& viewpoint = m_spaces[spaceIdx];
-   const Matrix3D* proj = spaceRef == SR_ROOM ? m_roomProj : m_sceneProj;
-   for (unsigned int eye = 0; eye < 2; eye++)
-   {
-      mvp.SetView(eye, viewpoint.m_view[eye]);
-      mvp.SetProj(eye, proj[eye]);
-   }
-}
 
 void VRDevice::RecenterRoom()
 {
 #if defined(ENABLE_XR)
    m_headsetRecenterPending = true;
    m_controllerRecenterEnabled = false;
+#endif
+}
+
+void VRDevice::OffsetUILayer(float rightCm, float frontCm, float upCm)
+{
+#if defined(ENABLE_XR)
+   const std::lock_guard lock(m_uiLayerAdjustmentMutex);
+   m_pendingUILayerOffsetRightCm += rightCm;
+   m_pendingUILayerOffsetFrontCm += frontCm;
+   m_pendingUILayerOffsetUpCm += upCm;
+#endif
+}
+
+void VRDevice::RecenterUILayer()
+{
+#if defined(ENABLE_XR)
+   // As for room recentering, cancel continuous controller positioning so that it does not immediately override the recenter
+   m_controllerRecenterEnabled = false;
+   {
+      const std::lock_guard lock(m_uiLayerAdjustmentMutex);
+      m_pendingUILayerOffsetRightCm = 0.f;
+      m_pendingUILayerOffsetFrontCm = 0.f;
+      m_pendingUILayerOffsetUpCm = 0.f;
+   }
+   m_uiLayerReanchor = true;
 #endif
 }
 

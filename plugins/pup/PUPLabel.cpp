@@ -18,6 +18,7 @@
 #include "RSJparser/RSJparser.tcc"
 #pragma warning(pop)
 
+#include <bit>
 #include <filesystem>
 #include <format>
 
@@ -101,90 +102,123 @@ static void ApplyFilter(SDL_Surface* surf, int filterMode)
    const int w = surf->w;
    const int h = surf->h;
 
-   for (int y = 0; y < h; y++)
+   // One branchless loop per mode, so that each gets auto-vectorized
+   switch (filterMode)
    {
-      int ofs = y * pitch;
-      if (filterMode == 5) // clear
+   case 1: // invertRGB (255 - x == x ^ 255 for bytes)
+      for (int y = 0; y < h; y++)
       {
-         memset(pixels + ofs, 0, w*sizeof(uint32_t));
-         continue;
+         uint32_t* const __restrict row = pixels + static_cast<size_t>(y) * pitch;
+         for (int x = 0; x < w; x++)
+            row[x] ^= 0x00FFFFFFu;
       }
-      for (int x = 0; x < w; x++,ofs++)
-      {
-         uint32_t& px = pixels[ofs];
-         const uint8_t r = px & 0xFF;
-         const uint8_t g = (px >> 8) & 0xFF;
-         const uint8_t b = (px >> 16) & 0xFF;
-         const uint8_t a = (px >> 24) /*& 0xFF*/;
+      break;
 
-         switch (filterMode)
+   case 2: // invert (RGB + alpha)
+      for (int y = 0; y < h; y++)
+      {
+         uint32_t* const __restrict row = pixels + static_cast<size_t>(y) * pitch;
+         for (int x = 0; x < w; x++)
+            row[x] = ~row[x];
+      }
+      break;
+
+   case 3: // grayscale
+      for (int y = 0; y < h; y++)
+      {
+         uint32_t* const __restrict row = pixels + static_cast<size_t>(y) * pitch;
+         for (int x = 0; x < w; x++)
          {
-         case 1: // invertRGB
-            px = (a << 24) | ((255 - b) << 16) | ((255 - g) << 8) | (255 - r);
-            break;
-         case 2: // invert (RGB + alpha)
-            px = ((255 - a) << 24) | ((255 - b) << 16) | ((255 - g) << 8) | (255 - r);
-            break;
-         case 3: // grayscale
-         {
-            const uint8_t gray = static_cast<uint8_t>(0.299f * r + 0.587f * g + 0.114f * b);
-            px = (a << 24) | (gray << 16) | (gray << 8) | gray;
-            break;
-         }
-         case 4: // invertalpha
-            px = ((255 - a) << 24) | (b << 16) | (g << 8) | r;
-            break;
-         //case 5: // clear
-         //   px = 0;
-         //   break;
+            const uint32_t px = row[x];
+            // note: MSVC only vectorizes signed int <-> float conversions
+            const uint32_t gray = static_cast<uint32_t>(static_cast<int>(0.299f * static_cast<float>(static_cast<int>(px & 0xFF)) + 0.587f * static_cast<float>(static_cast<int>((px >> 8) & 0xFF)) + 0.114f * static_cast<float>(static_cast<int>((px >> 16) & 0xFF))));
+            row[x] = (px & 0xFF000000u) | (gray << 16) | (gray << 8) | gray;
          }
       }
-   }
-   SDL_UnlockSurface(surf);
+      break;
 
-   if (filterMode == 6)
+   case 4: // invertalpha
+      for (int y = 0; y < h; y++)
+      {
+         uint32_t* const __restrict row = pixels + static_cast<size_t>(y) * pitch;
+         for (int x = 0; x < w; x++)
+            row[x] ^= 0xFF000000u;
+      }
+      break;
+
+   case 5: // clear
+      for (int y = 0; y < h; y++)
+         memset(pixels + static_cast<size_t>(y) * pitch, 0, w * sizeof(uint32_t));
+      break;
+
+   case 6: // box blur
    {
-      // PUP filter 6 is a box blur (radius 5). Keep it simple and separable so the
-      // costly row pass is only executed once per frame.
+      // Box blur (radius 5, clamped edges) as 2 separable running-sum passes, same result as summing the 11 taps
+      if (w <= 0 || h <= 0)
+         break;
       constexpr int radius = 5;
-      SDL_LockSurface(surf);
-      uint32_t* const pixels = (uint32_t*)surf->pixels;
-      const int pitch = surf->pitch / 4;
-      vector<uint32_t> tmp(static_cast<size_t>(surf->w) * surf->h);
-      for (int y = 0; y < surf->h; y++)
+      constexpr uint32_t count = 2 * radius + 1;
+      vector<uint32_t> tmp(static_cast<size_t>(w) * h);
+
+      // Horizontal pass, sliding the window along each row
+      for (int y = 0; y < h; y++)
       {
-         for (int x = 0; x < surf->w; x++)
+         const uint32_t* const __restrict src = pixels + static_cast<size_t>(y) * pitch;
+         uint32_t* const __restrict dst = tmp.data() + static_cast<size_t>(y) * w;
+         uint32_t r = 0, g = 0, b = 0, a = 0;
+         for (int dx = -radius; dx <= radius; dx++)
          {
-            uint32_t r = 0, g = 0, b = 0, a = 0;
-            int count = 0;
-            for (int dx = -radius; dx <= radius; dx++)
-            {
-               const int sx = std::clamp(x + dx, 0, surf->w - 1);
-               const uint32_t px = pixels[y * pitch + sx];
-               r += px & 0xFF; g += (px >> 8) & 0xFF; b += (px >> 16) & 0xFF; a += (px >> 24) & 0xFF;
-               count++;
-            }
-            tmp[static_cast<size_t>(y) * surf->w + x] = ((a / count) << 24) | ((b / count) << 16) | ((g / count) << 8) | (r / count);
+            const uint32_t px = src[std::clamp(dx, 0, w - 1)];
+            r += px & 0xFF; g += (px >> 8) & 0xFF; b += (px >> 16) & 0xFF; a += px >> 24;
+         }
+         for (int x = 0; x < w; x++)
+         {
+            dst[x] = ((a / count) << 24) | ((b / count) << 16) | ((g / count) << 8) | (r / count);
+            const uint32_t out = src[std::max(x - radius, 0)];
+            const uint32_t in = src[std::min(x + radius + 1, w - 1)];
+            r += (in & 0xFF) - (out & 0xFF);
+            g += ((in >> 8) & 0xFF) - ((out >> 8) & 0xFF);
+            b += ((in >> 16) & 0xFF) - ((out >> 16) & 0xFF);
+            a += (in >> 24) - (out >> 24);
          }
       }
-      for (int y = 0; y < surf->h; y++)
+
+      // Vertical pass, with per column running sums (the loops over columns get auto-vectorized)
+      vector<uint32_t> sums(static_cast<size_t>(w) * 4, 0);
+      uint32_t* const __restrict sr = sums.data();
+      uint32_t* const __restrict sg = sr + w;
+      uint32_t* const __restrict sb = sg + w;
+      uint32_t* const __restrict sa = sb + w;
+      for (int dy = -radius; dy <= radius; dy++)
       {
-         for (int x = 0; x < surf->w; x++)
+         const uint32_t* const __restrict src = tmp.data() + static_cast<size_t>(std::clamp(dy, 0, h - 1)) * w;
+         for (int x = 0; x < w; x++)
          {
-            uint32_t r = 0, g = 0, b = 0, a = 0;
-            int count = 0;
-            for (int dy = -radius; dy <= radius; dy++)
-            {
-               const int sy = std::clamp(y + dy, 0, surf->h - 1);
-               const uint32_t px = tmp[static_cast<size_t>(sy) * surf->w + x];
-               r += px & 0xFF; g += (px >> 8) & 0xFF; b += (px >> 16) & 0xFF; a += (px >> 24) & 0xFF;
-               count++;
-            }
-            pixels[y * pitch + x] = ((a / count) << 24) | ((b / count) << 16) | ((g / count) << 8) | (r / count);
+            const uint32_t px = src[x];
+            sr[x] += px & 0xFF; sg[x] += (px >> 8) & 0xFF; sb[x] += (px >> 16) & 0xFF; sa[x] += px >> 24;
          }
       }
-      SDL_UnlockSurface(surf);
+      for (int y = 0; y < h; y++)
+      {
+         uint32_t* const __restrict dst = pixels + static_cast<size_t>(y) * pitch;
+         for (int x = 0; x < w; x++)
+            dst[x] = ((sa[x] / count) << 24) | ((sb[x] / count) << 16) | ((sg[x] / count) << 8) | (sr[x] / count);
+         const uint32_t* const __restrict out = tmp.data() + static_cast<size_t>(std::max(y - radius, 0)) * w;
+         const uint32_t* const __restrict in = tmp.data() + static_cast<size_t>(std::min(y + radius + 1, h - 1)) * w;
+         for (int x = 0; x < w; x++)
+         {
+            const uint32_t pi = in[x], po = out[x];
+            sr[x] +=  (pi        & 0xFF) -  (po        & 0xFF);
+            sg[x] += ((pi >> 8)  & 0xFF) - ((po >> 8)  & 0xFF);
+            sb[x] += ((pi >> 16) & 0xFF) - ((po >> 16) & 0xFF);
+            sa[x] +=  (pi >> 24)         -  (po >> 24);
+         }
+      }
+      break;
    }
+   }
+
+   SDL_UnlockSurface(surf);
 }
 
 #ifndef GetRValue
@@ -211,6 +245,8 @@ PUPLabel::PUPLabel(PUPManager* manager, const string& szName, const string& szFo
    , m_visible(visible)
    , m_pagenum(pagenum)
 {
+   m_shadowType = manager->m_labelShadowType;
+   m_shadowColor = manager->m_labelShadowColor;
    if (!szFont.empty() && !m_pFont)
    {
       LOGE("Font not found: label=" + szName + ", font=" + szFont);
@@ -221,6 +257,9 @@ PUPLabel::~PUPLabel()
 {
    if (m_pendingTextureUpdate.valid())
       m_pendingTextureUpdate.wait();
+   for (auto& entry : m_textRasters)
+      if (entry.second.pending.valid())
+         entry.second.pending.wait();
    if (m_pSourceImage)
       SDL_DestroySurface(m_pSourceImage);
 }
@@ -233,13 +272,10 @@ void PUPLabel::SetCaption(const string& szCaption)
    if (szCaption == "`u`")
       return;
 
-   // FN 46 pad mode: PinUP turns '~' into two spaces instead of a line break and
+   // FN 46 pad mode: PinUP turns '~' into a line break with a space on each side and
    // wraps text captions in a space on each side.
    const bool padText = m_pScreen && m_pScreen->m_padTextAlways;
-   string szText = padText ? string_replace_all(szCaption, "~"s, "  "s) : szCaption;
-   if (!padText)
-      std::ranges::replace(szText.begin(), szText.end(), '~', '\n');
-   szText = string_replace_all(szText, "\\r"s, '\n');
+   string szText = szCaption;
 
    // PUP supports an embedded color suffix: "SOME TEXT|16744448". The color is
    // applied before the caption-change test so a color-only update still redraws.
@@ -248,6 +284,19 @@ void PUPLabel::SetCaption(const string& szCaption)
    {
       embeddedColor = string_to_int(szText.substr(colorPos + 1), 16744448);
       szText.resize(colorPos);
+   }
+
+   const string szExt = extension_from_path(szText);
+   const bool isAnimatedImage = (szExt == "gif" || szExt == "apng" || szExt == "agif");
+   const bool isImageCaption = (isAnimatedImage || szExt == "png" || szExt == "bmp" || szExt == "jpg" || szExt == "jpeg");
+
+   if (!isImageCaption)
+   {
+      if (padText)
+         szText = string_replace_all(szText, "~"s, " \n "s);
+      else
+         std::ranges::replace(szText.begin(), szText.end(), '~', '\n');
+      szText = string_replace_all(szText, "\\r"s, '\n');
    }
 
    {
@@ -261,10 +310,6 @@ void PUPLabel::SetCaption(const string& szCaption)
 
       if (m_szCaption == szText)
          return;
-
-      const string szExt = extension_from_path(szText);
-      const bool isAnimatedImage = (szExt == "gif" || szExt == "apng" || szExt == "agif");
-      const bool isImageCaption = (isAnimatedImage || szExt == "png" || szExt == "bmp" || szExt == "jpg" || szExt == "jpeg");
 
       if (!isImageCaption)
       {
@@ -357,6 +402,40 @@ void PUPLabel::ClearAnimationInternal()
    }
 }
 
+void PUPLabel::SetScreen(PUPScreen* pScreen)
+{
+   m_pScreen = pScreen;
+   m_yScaleOverride = pScreen ? pScreen->m_labelYScale : 0.f;
+}
+
+float PUPLabel::YScale(const SDL_Rect& rect) const
+{
+   if (!m_pScreen || m_pManager->GetEngine() != PUPManager::Engine::PinUP20)
+      return 1.f;
+   if (m_yScaleOverride > 0.f)
+      return m_yScaleOverride;
+   const bool canvas = m_pScreen->m_labelCanvasW > 0;
+   const float w = static_cast<float>(std::max(canvas ? m_pScreen->m_labelCanvasW : rect.w, 10));
+   const float h = static_cast<float>(std::max(canvas ? m_pScreen->m_labelCanvasH : rect.h, 10));
+   float yScale = (w / 1.7777777f) / h;
+   if (yScale > 0.95f && yScale < 1.05f)
+      yScale = 1.f;
+   if (yScale > 1.5f)
+      yScale = 1.5f;
+   if (h > w)
+      yScale = 1.f;
+   return yScale;
+}
+
+int PUPLabel::EffectiveShadowType() const
+{
+   if (m_shadowType < 0)
+      return 2;
+   if (m_pManager->GetEngine() == PUPManager::Engine::PinUP20)
+      return m_shadowType >= 5 ? 0 : m_shadowType;
+   return std::min(m_shadowType, 2);
+}
+
 float PUPLabel::EffectiveSize() const
 {
    // PinUP's 'size' key sets TFont.Size in points at 96 dpi, i.e. an em height of 96/72 the
@@ -367,9 +446,9 @@ float PUPLabel::EffectiveSize() const
    return m_size * (96.f / 72.f) / m_pFont->GetWinScale();
 }
 
-SDL_FPoint PUPLabel::GetShadowOffsetPixels(float fontHeight) const
+SDL_FPoint PUPLabel::GetShadowOffsetPixels(float canvasHeight) const
 {
-   return { m_xOffsetIsPercent ? fontHeight * m_xoffset / 100.f : m_xoffset, m_yOffsetIsPercent ? fontHeight * m_yoffset / 100.f : m_yoffset };
+   return { m_xOffsetIsPercent ? std::round(canvasHeight * m_xoffset / 100.f) : m_xoffset, m_yOffsetIsPercent ? std::round(canvasHeight * m_yoffset / 100.f) : m_yoffset };
 }
 
 void PUPLabel::SetSpecial(const string& szSpecial)
@@ -569,9 +648,10 @@ void PUPLabel::SetSpecial(const string& szSpecial)
    case 2:
    {
       std::lock_guard lock(m_mutex);
+      const float sizeAtEntry = EffectiveSize();
       static constexpr std::string_view keyOrder[] = { "size", "fonth", "xpos", "ypos", "width", "height", "autow", "autoh", "zoom", "xoffset", "yoffset", "anistart", "anigif",
          "animate", "fname", "color", "xalign", "yalign", "pagenum", "quality", "rotate", "alpha", "xoffpix", "yoffpix", "qual", "bold", "italic", "underline", "normal",
-         "shadowcolor", "shadowtype", "shadowstate", "outline", "gradcolor", "gradstate", "grayscale", "filter", "dodefault", "maxlen", "transcolor", "gifstart", "gifend",
+         "shadowcolor", "shadowtype", "shadowstate", "outline", "shadowq", "gradcolor", "gradstate", "grayscale", "filter", "dodefault", "maxlen", "transcolor", "gifstart", "gifend",
          "gifloop", "anidispose", "anihide", "aniendhide", "rescale", "ztop", "zback", "forceshow", "forcehide", "stopani", "showstats", "v2", "dispose" };
       RSJobject& properties = json.as_object();
       vector<std::pair<string, RSJresource*>> ordered;
@@ -609,6 +689,7 @@ void PUPLabel::SetSpecial(const string& szSpecial)
             {
                m_size = newSize;
                m_sizeIsPoints = true;
+               m_yScaleOverride = m_pScreen ? m_pScreen->m_labelYScale : 0.f;
                m_dirty = true;
             }
          }
@@ -623,7 +704,7 @@ void PUPLabel::SetSpecial(const string& szSpecial)
          }
          else if (key == "fname")
          {
-            string szFont = value.as_str();
+            string szFont = value.as<string>();
             PUPFont* newFont = m_pManager->GetFont(szFont);
             if (!newFont)
                LOGE("Label font not found: name=" + m_szName + ", font=" + szFont);
@@ -640,6 +721,7 @@ void PUPLabel::SetSpecial(const string& szSpecial)
             {
                m_size = newSize;
                m_sizeIsPoints = false;
+               m_yScaleOverride = m_pScreen ? m_pScreen->m_labelYScale : 0.f;
                m_dirty = true;
             }
          }
@@ -759,7 +841,7 @@ void PUPLabel::SetSpecial(const string& szSpecial)
                m_dirty = true;
             }
          }
-         else if (key == "shadowtype")
+         else if (key == "shadowtype" || (key == "shadowq" && m_pManager->GetEngine() == PUPManager::Engine::PinUP20))
          {
             // shadowtype sets the rendering mode directly: 0=none, 1=drop shadow, 2=border
             const int newShadowType = value.as<int>();
@@ -771,8 +853,8 @@ void PUPLabel::SetSpecial(const string& szSpecial)
          }
          else if (key == "xoffset")
          {
-            // See pDMDLabelSetShadow / pDMDLabelSetBorder - shadow displacement as % of font height
-            const float newXOffset = static_cast<float>(value.as<double>());
+            // See pDMDLabelSetShadow / pDMDLabelSetBorder - shadow displacement as % of the text height
+            const float newXOffset = static_cast<float>(value.as<double>()) * sizeAtEntry / 100.f;
             m_xOffsetIsPercent = true;
             if (m_xoffset != newXOffset)
             {
@@ -782,7 +864,7 @@ void PUPLabel::SetSpecial(const string& szSpecial)
          }
          else if (key == "yoffset")
          {
-            const float newYOffset = static_cast<float>(value.as<double>());
+            const float newYOffset = static_cast<float>(value.as<double>()) * sizeAtEntry / 100.f;
             m_yOffsetIsPercent = true;
             if (m_yoffset != newYOffset)
             {
@@ -1089,42 +1171,139 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
       m_dirty = true;
    }
 
-   if (m_pendingTextureUpdate.valid())
+   const bool contentDirty = m_dirty;
+   if (contentDirty)
    {
-      if (m_pendingTextureUpdate.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-      {
-         m_renderState = m_pendingTextureUpdate.get();
-         m_renderState.CreateTextureFromSurface();
-         m_animationFrame = -1;
-         m_animationStart = SDL_GetTicks();
-      }
-   }
-   else if (m_dirty
-      || (m_szPath.empty() && rect.h != m_renderState.m_prerenderedHeight)
-      || (m_szPath.empty() && fontColor != m_renderState.m_prerenderedColor))
-   {
-      m_dirty = false;
-      if (!m_szPath.empty())
-      {
-         m_pendingTextureUpdate = std::async(std::launch::async, [this]() {
-            std::lock_guard lock(m_mutex);
-            return UpdateImageTexture(m_type, m_szPath);
-         });
-      }
-      else if (m_pFont)
-         m_pendingTextureUpdate = std::async(std::launch::async, [this, rect, fontColor]() {
-            std::lock_guard lock(m_mutex);
-            const float fontHeight = (EffectiveSize() / 100.0f) * static_cast<float>(rect.h);
-            return UpdateLabelTexture(rect.w, rect.h, m_pFont, m_szCaption, EffectiveSize(), fontColor, m_shadowType, m_shadowColor, GetShadowOffsetPixels(fontHeight));
-         });
+      for (auto& entry : m_textRasters)
+         entry.second.dirty = true;
+      if (m_type == PUP_LABEL_TYPE_TEXT)
+         m_dirty = false;
    }
 
-   if (!m_renderState.m_pTexture)
+   const float yScale = YScale(rect);
+   RenderState* renderState = nullptr;
+   float textScale = 1.f;
+
+   if (m_type == PUP_LABEL_TYPE_TEXT)
+   {
+      const TextRasterKey key { rect.w, rect.h, std::bit_cast<uint32_t>(yScale) };
+      TextRaster& raster = m_textRasters[key];
+      raster.lastUsed = ++m_textRasterUseCounter;
+
+      if (raster.pending.valid())
+      {
+         if (raster.pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+         {
+            raster.state = raster.pending.get();
+            raster.state.CreateTextureFromSurface();
+         }
+      }
+      else if (raster.dirty || fontColor != raster.state.m_prerenderedColor)
+      {
+         raster.dirty = false;
+         if (m_pFont)
+         {
+            TextRenderParams params;
+            params.outWidth = rect.w;
+            params.outHeight = rect.h;
+            params.yScale = yScale;
+            params.font = m_pFont;
+            params.caption = m_szCaption;
+            params.size = EffectiveSize() * yScale;
+            params.color = fontColor;
+            params.shadowType = EffectiveShadowType();
+            params.shadowColor = m_shadowColor;
+            params.shadowOffset = GetShadowOffsetPixels(yScale * static_cast<float>(rect.h));
+            params.bold = m_bold;
+            params.italic = m_italic;
+            params.underline = m_underline;
+            params.outline = m_outline;
+            params.autoFitWidth = m_autoFitWidth;
+            params.autoFitHeight = m_autoFitHeight;
+            params.gradState = m_gradState;
+            params.gradColor = m_gradColor;
+            params.filterMode = m_filterMode;
+            params.renderAngle = m_renderAngle;
+            params.xAlign = m_xAlign;
+            params.labelName = m_szName;
+            raster.pending = std::async(std::launch::async, [params]() { return UpdateLabelTexture(params); });
+         }
+      }
+
+      // Output sizes are normally stable, so a few entries cover the desktop/VR pair.
+      // Eviction only guards against continuous resize creating an unbounded number of keys.
+      constexpr size_t maxTextRasters = 4;
+      while (m_textRasters.size() > maxTextRasters)
+      {
+         auto oldest = m_textRasters.end();
+         for (auto it = m_textRasters.begin(); it != m_textRasters.end(); ++it)
+         {
+            if (&it->second == &raster || (it->second.pending.valid() && it->second.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready))
+               continue;
+            if (oldest == m_textRasters.end() || it->second.lastUsed < oldest->second.lastUsed)
+               oldest = it;
+         }
+         if (oldest == m_textRasters.end())
+            break;
+         m_textRasters.erase(oldest);
+      }
+
+      if (raster.state.m_pTexture)
+         renderState = &raster.state;
+      else
+      {
+         TextRaster* fallback = nullptr;
+         float fallbackPixels = 0.f;
+         for (auto& entry : m_textRasters)
+         {
+            TextRaster& candidate = entry.second;
+            if (!candidate.state.m_pTexture)
+               continue;
+            const float rasterPixels = candidate.state.m_prerenderedYScale * static_cast<float>(candidate.state.m_prerenderedHeight);
+            if (!fallback || rasterPixels > fallbackPixels)
+            {
+               fallback = &candidate;
+               fallbackPixels = rasterPixels;
+            }
+         }
+         if (fallback)
+         {
+            renderState = &fallback->state;
+            if (fallbackPixels > 0.f)
+               textScale = (yScale * static_cast<float>(rect.h)) / fallbackPixels;
+         }
+      }
+   }
+   else
+   {
+      if (m_pendingTextureUpdate.valid())
+      {
+         if (m_pendingTextureUpdate.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+         {
+            m_renderState = m_pendingTextureUpdate.get();
+            m_renderState.CreateTextureFromSurface();
+            m_animationFrame = -1;
+            m_animationStart = SDL_GetTicks();
+         }
+      }
+      else if (contentDirty)
+      {
+         m_dirty = false;
+         const bool rotating = (m_renderAngle != 0.f) || (m_animation && m_animation->IsWiggle());
+         m_pendingTextureUpdate = std::async(std::launch::async, [this, type = m_type, path = m_szPath, filterMode = m_filterMode, angle = m_renderAngle, rotating]() {
+            return UpdateImageTexture(type, path, filterMode, angle, rotating);
+         });
+      }
+      renderState = &m_renderState;
+   }
+
+   if (!renderState || !renderState->m_pTexture)
       return;
+   RenderState& activeState = *renderState;
 
-   if (m_renderState.m_pAnimation)
+   if (activeState.m_pAnimation)
    {
-      const int frameCount = m_renderState.m_pAnimation->count;
+      const int frameCount = activeState.m_pAnimation->count;
       const int startFrame = (m_gifStart >= 0 && m_gifStart < frameCount) ? m_gifStart : 0;
       const int endFrame = (m_gifEnd >= 0 && m_gifEnd < frameCount) ? m_gifEnd : frameCount - 1;
 
@@ -1149,8 +1328,8 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
          }
          else
          {
-            const int startOffset = startFrame > 0 ? m_renderState.m_accumulatedDelays[startFrame - 1] : 0;
-            const int rangeDuration = m_renderState.m_accumulatedDelays[endFrame] - startOffset;
+            const int startOffset = startFrame > 0 ? activeState.m_accumulatedDelays[startFrame - 1] : 0;
+            const int rangeDuration = activeState.m_accumulatedDelays[endFrame] - startOffset;
             int frameTime = elapsed;
             if (rangeDuration > 0)
             {
@@ -1162,7 +1341,7 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
                   finished = m_animating;
                }
             }
-            const auto& delays = m_renderState.m_accumulatedDelays;
+            const auto& delays = activeState.m_accumulatedDelays;
             expectedFrame = static_cast<int>(std::upper_bound(delays.begin() + startFrame, delays.begin() + endFrame + 1, startOffset + frameTime) - delays.begin());
             if (expectedFrame > endFrame)
                expectedFrame = endFrame;
@@ -1189,7 +1368,7 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
       {
          m_animationFrame = expectedFrame;
          // TODO perform conversion on the ancillary thread and not at render time
-         SDL_Surface* const frame = m_renderState.m_pAnimation->frames[m_animationFrame];
+         SDL_Surface* const frame = activeState.m_pAnimation->frames[m_animationFrame];
          SDL_Surface* surf = frame;
          if (surf->format != SDL_PIXELFORMAT_RGBA32)
             surf = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
@@ -1201,7 +1380,7 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
          {
             SDL_LockSurface(surf);
             // TODO handle situations where width != pitch
-            UpdateTexture(&m_renderState.m_pTexture, surf->w, surf->h, VPXTextureFormat::VPXTEXFMT_sRGBA8, surf->pixels);
+            UpdateTexture(&activeState.m_pTexture, surf->w, surf->h, VPXTextureFormat::VPXTEXFMT_sRGBA8, surf->pixels);
             SDL_UnlockSurface(surf);
          }
          if (surf != frame)
@@ -1213,8 +1392,8 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
    float height;
    if (m_type == PUP_LABEL_TYPE_TEXT)
    {
-      width = m_renderState.m_width;
-      height = m_renderState.m_height;
+      width = activeState.m_width * textScale;
+      height = activeState.m_height * textScale;
    }
    else
    {
@@ -1223,13 +1402,13 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
       // Scale the dest by m_imageScale* so a rotated (grown) texture keeps its on-screen size.
       const bool isBackground = StrCompareNoCase(m_szName, "pBackground"s);
       const float baseWidth = isBackground ? static_cast<float>(rect.w)
-         : m_imageWidthSet ? (m_imageWidth / 100.0f) * static_cast<float>(rect.w)
-                           : static_cast<float>(m_renderState.m_sourceWidth);
+         : m_imageWidthSet                 ? (m_imageWidth / 100.0f) * static_cast<float>(rect.w)
+                                           : static_cast<float>(activeState.m_sourceWidth);
       const float baseHeight = isBackground ? static_cast<float>(rect.h)
-         : m_imageHeightSet ? (m_imageHeight / 100.0f) * static_cast<float>(rect.h)
-                            : static_cast<float>(m_renderState.m_sourceHeight);
-      width = baseWidth * m_renderState.m_imageScaleX;
-      height = baseHeight * m_renderState.m_imageScaleY;
+         : m_imageHeightSet                 ? (m_imageHeight / 100.0f) * static_cast<float>(rect.h)
+                                            : static_cast<float>(activeState.m_sourceHeight);
+      width = baseWidth * activeState.m_imageScaleX;
+      height = baseHeight * activeState.m_imageScaleY;
    }
 
    SDL_FRect dest = { static_cast<float>(rect.x), static_cast<float>(rect.y), width, height };
@@ -1262,7 +1441,7 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
    const float yPosOffset = static_cast<float>(rect.h) * yposPercent;
    dest.y += yPosOffset;
 
-   const float alignHeight = (m_type == PUP_LABEL_TYPE_TEXT && m_renderState.m_logicalHeight > 0) ? m_renderState.m_logicalHeight : height;
+   const float alignHeight = (m_type == PUP_LABEL_TYPE_TEXT && activeState.m_logicalHeight > 0) ? activeState.m_logicalHeight * textScale : height;
    float alignOffset = 0.f;
    if (m_yAlign == PUP_LABEL_YALIGN_CENTER)
       alignOffset = -(alignHeight / 2.f);
@@ -1271,14 +1450,10 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
    dest.y += alignOffset;
 
    if (m_type == PUP_LABEL_TYPE_TEXT)
-      dest.y += m_renderState.m_baselineOffset;
+      dest.y += activeState.m_baselineOffset * textScale;
 
-   if (m_shadowType == 2)
-   {
-      const float fontHeight = (EffectiveSize() / 100.0f) * static_cast<float>(rect.h);
-      const SDL_FPoint shadowOffset = GetShadowOffsetPixels(fontHeight);
-      dest.x += static_cast<float>(static_cast<int>(shadowOffset.x)) * -2.f;
-   }
+   dest.x += activeState.m_stampOriginX * textScale;
+   dest.y += activeState.m_stampOriginY * textScale;
 
    bool visible = true;
    if (m_animation)
@@ -1325,14 +1500,12 @@ void PUPLabel::Render(VPXRenderContext2D* const ctx, const SDL_Rect& rect, int p
    {
       // Rotation and animated text color are baked into the texture (see RotateSurface /
       // UpdateLabelTexture), so none are applied here.
-      const VPXTextureInfo* texInfo = GetTextureInfo(m_renderState.m_pTexture);
-      ClipDrawImage(ctx, m_renderState.m_pTexture, 1.f, 1.f, 1.f, alpha,
-         0.f, 0.f, static_cast<float>(texInfo->width), static_cast<float>(texInfo->height),
-         0.f, 0.f, 0.f, dest, rect);
+      const VPXTextureInfo* texInfo = GetTextureInfo(activeState.m_pTexture);
+      ClipDrawImage(ctx, activeState.m_pTexture, 1.f, 1.f, 1.f, alpha, 0.f, 0.f, static_cast<float>(texInfo->width), static_cast<float>(texInfo->height), 0.f, 0.f, 0.f, dest, rect);
    }
 }
 
-PUPLabel::RenderState PUPLabel::UpdateImageTexture(PUP_LABEL_TYPE type, const std::filesystem::path& szPath)
+PUPLabel::RenderState PUPLabel::UpdateImageTexture(PUP_LABEL_TYPE type, const std::filesystem::path& szPath, int filterMode, float angle, bool rotating)
 {
    SetThreadName("PUPLabel.Upd." + m_szName);
 
@@ -1341,8 +1514,6 @@ PUPLabel::RenderState PUPLabel::UpdateImageTexture(PUP_LABEL_TYPE type, const st
    // Handle Image 'labels'
    if (type == PUP_LABEL_TYPE_IMAGE)
    {
-      // Treat an active wiggle as rotating so the cached source survives the angle crossing 0.
-      const bool rotating = (m_renderAngle != 0.f) || (m_animation && m_animation->IsWiggle());
       if (!rotating)
       {
          // No rotation: texture directly without keeping a cached source.
@@ -1360,8 +1531,8 @@ PUPLabel::RenderState PUPLabel::UpdateImageTexture(PUP_LABEL_TYPE type, const st
          if (image) {
             rs.m_sourceWidth = image->w;
             rs.m_sourceHeight = image->h;
-            if (m_filterMode > 0)
-               ApplyFilter(image, m_filterMode);
+            if (filterMode > 0)
+               ApplyFilter(image, filterMode);
             rs.m_pPendingSurface = image;
          }
          else
@@ -1387,9 +1558,9 @@ PUPLabel::RenderState PUPLabel::UpdateImageTexture(PUP_LABEL_TYPE type, const st
          if (m_pSourceImage) {
             SDL_Surface* work = SDL_ConvertSurface(m_pSourceImage, SDL_PIXELFORMAT_RGBA32);
             if (work) {
-               if (m_filterMode > 0)
-                  ApplyFilter(work, m_filterMode);
-               SDL_Surface* rotated = RotateSurface(work, m_renderAngle);
+               if (filterMode > 0)
+                  ApplyFilter(work, filterMode);
+               SDL_Surface* rotated = RotateSurface(work, angle);
                if (rotated) {
                   SDL_DestroySurface(work);
                   work = rotated;
@@ -1431,39 +1602,90 @@ PUPLabel::RenderState PUPLabel::UpdateImageTexture(PUP_LABEL_TYPE type, const st
    return rs;
 }
 
-PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, PUPFont* pFont, const string& szCaption, float size, int color, int shadowstate, int shadowcolor, SDL_FPoint offsetPixels)
+static SDL_Surface* RenderTextLines(TTF_Font* font, const string& text, SDL_Color color, PUP_LABEL_XALIGN align, float lineStep)
 {
-   SetThreadName("PUPLabel.Upd." + m_szName);
+   vector<SDL_Surface*> lines;
+   int width = 0;
+   size_t start = 0;
+   while (start <= text.size())
+   {
+      size_t end = text.find('\n', start);
+      if (end == string::npos)
+         end = text.size();
+      SDL_Surface* const line = end > start ? TTF_RenderText_Blended(font, text.c_str() + start, end - start, color) : nullptr;
+      if (line)
+         width = std::max(width, line->w);
+      lines.push_back(line);
+      start = end + 1;
+   }
+   if (lines.size() == 1)
+      return lines[0];
+
+   const int step = static_cast<int>(std::lround(lineStep));
+   const int rowHeight = TTF_GetFontHeight(font) + 2 * TTF_GetFontOutline(font);
+   SDL_Surface* const merged = width > 0 ? SDL_CreateSurface(width, step * (static_cast<int>(lines.size()) - 1) + rowHeight, SDL_PIXELFORMAT_ARGB8888) : nullptr;
+   for (size_t i = 0; i < lines.size(); i++)
+   {
+      SDL_Surface* const line = lines[i];
+      if (!line)
+         continue;
+      if (merged)
+      {
+         const int x = align == PUP_LABEL_XALIGN_CENTER ? (width - line->w) / 2 : align == PUP_LABEL_XALIGN_RIGHT ? width - line->w : 0;
+         SDL_Rect dst = { x, static_cast<int>(i) * step, line->w, line->h };
+         SDL_SetSurfaceBlendMode(line, SDL_BLENDMODE_NONE);
+         SDL_BlitSurface(line, nullptr, merged, &dst);
+      }
+      SDL_DestroySurface(line);
+   }
+   return merged;
+}
+
+PUPLabel::RenderState PUPLabel::UpdateLabelTexture(const TextRenderParams& params)
+{
+   SetThreadName("PUPLabel.Upd." + params.labelName);
+
+   const int outWidth = params.outWidth;
+   const int outHeight = params.outHeight;
+   const float yScale = params.yScale;
+   PUPFont* const pFont = params.font;
+   const string& szCaption = params.caption;
+   const float size = params.size;
+   const int color = params.color;
+   const int shadowstate = params.shadowType;
+   const int shadowcolor = params.shadowColor;
+   const SDL_FPoint offsetPixels = params.shadowOffset;
 
    // TTF_Font may not be accessed simultaneously from multiple thread so serialize updates using a global static mutex
    std::lock_guard lock(m_fontMutex);
 
    RenderState rs;
+   rs.m_prerenderedWidth = outWidth;
    rs.m_prerenderedHeight = outHeight;
+   rs.m_prerenderedYScale = yScale;
    rs.m_prerenderedColor = color;
 
    const float fontHeight = (size / 100.0f) * static_cast<float>(outHeight);
    TTF_FontStyleFlags style = TTF_STYLE_NORMAL;
    // FIXME TTF_STYLE_BOLD gives bad results (test with Blood Machines, during Bonus sequence)
-   // style |= m_bold ? TTF_STYLE_BOLD : 0;
-   if (m_italic) style |= TTF_STYLE_ITALIC;
-   if (m_underline) style |= TTF_STYLE_UNDERLINE;
+   // style |= params.bold ? TTF_STYLE_BOLD : 0;
+   if (params.italic)
+      style |= TTF_STYLE_ITALIC;
+   if (params.underline)
+      style |= TTF_STYLE_UNDERLINE;
 
    const PUPFont::SizeMetrics metrics = pFont->Apply(fontHeight);
    TTF_Font* const pTTFFont = pFont->GetTTFFont();
 
-   const float shadowTop = (m_shadowType == 2) ? static_cast<float>(SDL_max(1, static_cast<int>(SDL_max(std::abs(offsetPixels.x), std::abs(offsetPixels.y))) - 2)) : 0.f;
+   const float shadowTop = (shadowstate == 2) ? static_cast<float>(SDL_max(1, static_cast<int>(SDL_max(std::abs(offsetPixels.x), std::abs(offsetPixels.y))) - 2)) : 0.f;
    rs.m_baselineOffset = metrics.winAscent - metrics.sdlAscent - shadowTop;
 
    // FIXME TTF_SetFontOutline does not gives clean outlines
-   // TTF_SetFontOutline(pTTFFont, m_outline);
+   // TTF_SetFontOutline(pTTFFont, params.outline);
    TTF_SetFontOutline(pTTFFont, 0);
    TTF_SetFontStyle(pTTFFont, style);
    TTF_SetFontHinting(pTTFFont, TTF_HINTING_NORMAL);
-   TTF_SetFontWrapAlignment(pTTFFont,
-      m_xAlign == PUP_LABEL_XALIGN_CENTER ? TTF_HORIZONTAL_ALIGN_CENTER :
-      m_xAlign == PUP_LABEL_XALIGN_RIGHT  ? TTF_HORIZONTAL_ALIGN_RIGHT :
-                                            TTF_HORIZONTAL_ALIGN_LEFT);
+   TTF_SetFontKerning(pTTFFont, false);
 
    string text = szCaption;
 
@@ -1491,15 +1713,15 @@ PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, 
    const int lineCount = 1 + static_cast<int>(std::count(text.begin(), text.end(), '\n'));
 
    // See pDMDLabelSetAutoSize - shrink font until text fits within autow/autoh dimensions
-   const float maxW = (m_autoFitWidth > 0) ? (m_autoFitWidth / 100.0f) * static_cast<float>(outWidth) : 0;
-   const float maxH = (m_autoFitHeight > 0) ? (m_autoFitHeight / 100.0f) * static_cast<float>(outHeight) : 0;
+   const float maxW = (params.autoFitWidth > 0) ? (params.autoFitWidth / 100.0f) * static_cast<float>(outWidth) : 0;
+   const float maxH = (params.autoFitHeight > 0) ? (params.autoFitHeight / 100.0f) * static_cast<float>(outHeight) : 0;
    float adjustedHeight = fontHeight;
 
    SDL_Color textColor = { GetRValue(color), GetGValue(color), GetBValue(color), 255 };
-   SDL_Surface* pTextSurface = TTF_RenderText_Blended_Wrapped(pTTFFont, text.c_str(), text.length(), textColor, 0);
+   SDL_Surface* pTextSurface = RenderTextLines(pTTFFont, text, textColor, params.xAlign, adjustedHeight);
    if (!pTextSurface)
    {
-      LOGE("Unable to render text: label=" + m_szName + ", error=" + SDL_GetError());
+      LOGE("Unable to render text: label=" + params.labelName + ", error=" + SDL_GetError());
       return rs;
    }
 
@@ -1512,7 +1734,7 @@ PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, 
       adjustedHeight -= 2.f;
       pFont->Apply(adjustedHeight);
       SDL_DestroySurface(pTextSurface);
-      pTextSurface = TTF_RenderText_Blended_Wrapped(pTTFFont, text.c_str(), text.length(), textColor, 0);
+      pTextSurface = RenderTextLines(pTTFFont, text, textColor, params.xAlign, adjustedHeight);
    }
 
    rs.m_logicalHeight = adjustedHeight * static_cast<float>(lineCount);
@@ -1526,32 +1748,32 @@ PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, 
       }
    }
 
-   if (m_gradState > 0)
+   if (params.gradState > 0)
    {
       SDL_LockSurface(pTextSurface);
       uint32_t* const __restrict pixels = (uint32_t*)pTextSurface->pixels;
       const int pitch = pTextSurface->pitch / 4;
+      const int w = pTextSurface->w; // Invariant loop bound, for auto-vectorization
       const int h = pTextSurface->h;
       const int hm1 = (h > 1 ? h - 1 : 1);
       // gradstate is the percentage of the text kept at the start color before
       // the gradient starts (PUP 1..100).
-      const int startLine = static_cast<int>(floorf(hm1 * (std::clamp(m_gradState, 0, 100) / 100.0f)));
+      const int startLine = static_cast<int>(floorf(hm1 * (std::clamp(params.gradState, 0, 100) / 100.0f)));
       const int gradHeight = std::max(1, hm1 - startLine);
       for (int y = 0; y < h; y++)
       {
          const int gy = std::clamp(y - startLine, 0, gradHeight);
          const int sR = GetRValue(color), sG = GetGValue(color), sB = GetBValue(color);
-         const uint32_t gr = sR + gy * ((int)GetRValue(m_gradColor) - sR) / gradHeight;
-         const uint32_t gg = sG + gy * ((int)GetGValue(m_gradColor) - sG) / gradHeight;
-         const uint32_t gb = sB + gy * ((int)GetBValue(m_gradColor) - sB) / gradHeight;
+         const uint32_t gr = sR + gy * ((int)GetRValue(params.gradColor) - sR) / gradHeight;
+         const uint32_t gg = sG + gy * ((int)GetGValue(params.gradColor) - sG) / gradHeight;
+         const uint32_t gb = sB + gy * ((int)GetBValue(params.gradColor) - sB) / gradHeight;
          const uint32_t g = (gb << 16) | (gg << 8) | gr;
-         size_t ofs = y*pitch;
-         for (int x = 0; x < pTextSurface->w; x++,ofs++)
+         uint32_t* const __restrict row = pixels + static_cast<size_t>(y) * pitch;
+         for (int x = 0; x < w; x++)
          {
-            uint32_t& px = pixels[ofs];
+            const uint32_t px = row[x];
             const uint32_t a = px & 0xFF000000u;
-            if (a != 0)
-               px = a | g;
+            row[x] = a ? (a | g) : px; // Branchless, for auto-vectorization
          }
       }
       SDL_UnlockSurface(pTextSurface);
@@ -1569,12 +1791,12 @@ PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, 
       const int outline = SDL_max(1, SDL_max(absxoff, absyoff) - 2);
       const SDL_Color shadowColor = { GetRValue(shadowcolor), GetGValue(shadowcolor), GetBValue(shadowcolor), 255 };
       TTF_SetFontOutline(pTTFFont, outline);
-      SDL_Surface* pOutlineSurface = TTF_RenderText_Blended_Wrapped(pTTFFont, text.c_str(), text.length(), shadowColor, 0);
+      SDL_Surface* pOutlineSurface = RenderTextLines(pTTFFont, text, shadowColor, params.xAlign, adjustedHeight);
       TTF_SetFontOutline(pTTFFont, 0);
 
       if (!pOutlineSurface)
       {
-         LOGE("Unable to render outline: label=" + m_szName + ", error=" + SDL_GetError());
+         LOGE("Unable to render outline: label=" + params.labelName + ", error=" + SDL_GetError());
          SDL_DestroySurface(pTextSurface);
          return rs;
       }
@@ -1583,7 +1805,7 @@ PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, 
       SDL_DestroySurface(pOutlineSurface);
       if (!pMergedSurface)
       {
-         LOGE("Unable to convert outline: label=" + m_szName + ", error=" + SDL_GetError());
+         LOGE("Unable to convert outline: label=" + params.labelName + ", error=" + SDL_GetError());
          SDL_DestroySurface(pTextSurface);
          return rs;
       }
@@ -1592,12 +1814,12 @@ PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, 
       SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, &textRect);
       SDL_DestroySurface(pTextSurface);
 
-      if (m_filterMode > 0)
-         ApplyFilter(pMergedSurface, m_filterMode);
+      if (params.filterMode > 0)
+         ApplyFilter(pMergedSurface, params.filterMode);
 
-      if (m_renderAngle != 0.f)
+      if (params.renderAngle != 0.f)
       {
-         SDL_Surface* pRotated = RotateSurface(pMergedSurface, m_renderAngle);
+         SDL_Surface* pRotated = RotateSurface(pMergedSurface, params.renderAngle);
          if (pRotated)
          {
             SDL_DestroySurface(pMergedSurface);
@@ -1611,47 +1833,99 @@ PUPLabel::RenderState PUPLabel::UpdateLabelTexture(int outWidth, int outHeight, 
       return rs;
    }
 
-   SDL_Surface* pMergedSurface = SDL_CreateSurface(pTextSurface->w + absxoff, pTextSurface->h + absyoff, SDL_PIXELFORMAT_RGBA32);
-   if (!pMergedSurface)
+   SDL_Surface* pMergedSurface = nullptr;
+   if ((shadowstate == 3 || shadowstate == 4) && (xoffset != 0 || yoffset != 0))
    {
-      LOGE("Unable to render text: label=" + m_szName + ", error=" + SDL_GetError());
-      SDL_DestroySurface(pTextSurface);
-      return rs;
-   }
-
-   if (shadowstate && (xoffset != 0 || yoffset != 0))
-   {
-      // See pDMDLabelSetShadow - drop shadow: render shadow text at offset, foreground at origin
-      const SDL_Color shadowColor = { GetRValue(shadowcolor), GetGValue(shadowcolor), GetBValue(shadowcolor), 255 };
-      SDL_Surface* pShadowSurface = TTF_RenderText_Blended_Wrapped(pTTFFont, text.c_str(), text.length(), shadowColor, 0);
-      if (pShadowSurface)
+      vector<SDL_Point> stamps;
+      if (shadowstate == 3)
       {
-         SDL_Rect shadowRect = { (xoffset < 0) ? 0 : xoffset, (yoffset < 0) ? 0 : yoffset, pShadowSurface->w, pShadowSurface->h };
-         SDL_BlitSurface(pShadowSurface, nullptr, pMergedSurface, &shadowRect);
-
-         SDL_Rect textRect = { (xoffset < 0) ? -xoffset : 0, (yoffset < 0) ? -yoffset : 0, pTextSurface->w, pTextSurface->h };
-         SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, &textRect);
-         SDL_DestroySurface(pShadowSurface);
+         static constexpr int neighbours[][2] = { { -1, -1 }, { 0, -1 }, { 1, -1 }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 }, { 2, 0 }, { -2, 0 }, { 0, 2 }, { 0, -2 } };
+         for (const auto& n : neighbours)
+            stamps.push_back({ xoffset + n[0] * xoffset, yoffset + n[1] * yoffset });
       }
       else
       {
-         LOGE("Failed to render shadow: label=" + m_szName + ", error=" + SDL_GetError());
-         SDL_Rect textRect = { (xoffset < 0) ? -xoffset : 0, (yoffset < 0) ? -yoffset : 0, pTextSurface->w, pTextSurface->h };
-         SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, &textRect);
+         for (int k = 0; k < 16; k++)
+         {
+            const double a = k * M_PI / 8.0;
+            stamps.push_back({ xoffset + static_cast<int>(std::lround(cos(a) * xoffset)), yoffset + static_cast<int>(std::lround(sin(a) * yoffset)) });
+         }
       }
+      stamps.push_back({ xoffset, yoffset });
+      int minX = xoffset, minY = yoffset, maxX = xoffset, maxY = yoffset;
+      for (const SDL_Point& p : stamps)
+      {
+         minX = std::min(minX, p.x);
+         minY = std::min(minY, p.y);
+         maxX = std::max(maxX, p.x);
+         maxY = std::max(maxY, p.y);
+      }
+      pMergedSurface = SDL_CreateSurface(pTextSurface->w + maxX - minX, pTextSurface->h + maxY - minY, SDL_PIXELFORMAT_RGBA32);
+      if (!pMergedSurface)
+      {
+         LOGE("Unable to render text: label=" + params.labelName + ", error=" + SDL_GetError());
+         SDL_DestroySurface(pTextSurface);
+         return rs;
+      }
+      const SDL_Color shadowColor = { GetRValue(shadowcolor), GetGValue(shadowcolor), GetBValue(shadowcolor), 255 };
+      if (SDL_Surface* pShadowSurface = RenderTextLines(pTTFFont, text, shadowColor, params.xAlign, adjustedHeight); pShadowSurface)
+      {
+         for (const SDL_Point& p : stamps)
+         {
+            SDL_Rect stampRect = { p.x - minX, p.y - minY, pShadowSurface->w, pShadowSurface->h };
+            SDL_BlitSurface(pShadowSurface, nullptr, pMergedSurface, &stampRect);
+         }
+         SDL_DestroySurface(pShadowSurface);
+      }
+      SDL_Rect textRect = { xoffset - minX, yoffset - minY, pTextSurface->w, pTextSurface->h };
+      SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, &textRect);
+      rs.m_stampOriginX = static_cast<float>(minX);
+      rs.m_stampOriginY = static_cast<float>(minY);
    }
    else
    {
-      SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, nullptr);
+      pMergedSurface = SDL_CreateSurface(pTextSurface->w + absxoff, pTextSurface->h + absyoff, SDL_PIXELFORMAT_RGBA32);
+      if (!pMergedSurface)
+      {
+         LOGE("Unable to render text: label=" + params.labelName + ", error=" + SDL_GetError());
+         SDL_DestroySurface(pTextSurface);
+         return rs;
+      }
+
+      if (shadowstate && (xoffset != 0 || yoffset != 0))
+      {
+         // See pDMDLabelSetShadow - drop shadow: render shadow text at offset, foreground at origin
+         const SDL_Color shadowColor = { GetRValue(shadowcolor), GetGValue(shadowcolor), GetBValue(shadowcolor), 255 };
+         SDL_Surface* pShadowSurface = RenderTextLines(pTTFFont, text, shadowColor, params.xAlign, adjustedHeight);
+         if (pShadowSurface)
+         {
+            SDL_Rect shadowRect = { (xoffset < 0) ? 0 : xoffset, (yoffset < 0) ? 0 : yoffset, pShadowSurface->w, pShadowSurface->h };
+            SDL_BlitSurface(pShadowSurface, nullptr, pMergedSurface, &shadowRect);
+
+            SDL_Rect textRect = { (xoffset < 0) ? -xoffset : 0, (yoffset < 0) ? -yoffset : 0, pTextSurface->w, pTextSurface->h };
+            SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, &textRect);
+            SDL_DestroySurface(pShadowSurface);
+         }
+         else
+         {
+            LOGE("Failed to render shadow: label=" + params.labelName + ", error=" + SDL_GetError());
+            SDL_Rect textRect = { (xoffset < 0) ? -xoffset : 0, (yoffset < 0) ? -yoffset : 0, pTextSurface->w, pTextSurface->h };
+            SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, &textRect);
+         }
+      }
+      else
+      {
+         SDL_BlitSurface(pTextSurface, nullptr, pMergedSurface, nullptr);
+      }
    }
    SDL_DestroySurface(pTextSurface);
 
-   if (m_filterMode > 0)
-      ApplyFilter(pMergedSurface, m_filterMode);
+   if (params.filterMode > 0)
+      ApplyFilter(pMergedSurface, params.filterMode);
 
-   if (m_renderAngle != 0.f)
+   if (params.renderAngle != 0.f)
    {
-      SDL_Surface* pRotated = RotateSurface(pMergedSurface, m_renderAngle);
+      SDL_Surface* pRotated = RotateSurface(pMergedSurface, params.renderAngle);
       if (pRotated)
       {
          SDL_DestroySurface(pMergedSurface);
@@ -1822,7 +2096,8 @@ void PUPLabel::Animation::Restore()
 
 bool PUPLabel::Animation::Update(const SDL_Rect& screenRect, const SDL_FRect& labelRect)
 {
-   const uint64_t elapsed = SDL_GetTicks() - m_startTimestamp;
+   const int paintInterval = m_label->m_pScreen ? m_label->m_pScreen->m_paintInterval : 32;
+   const uint64_t elapsed = (SDL_GetTicks() - m_startTimestamp) * 32 / paintInterval;
 
    if (elapsed >= m_lengthMs)
    {

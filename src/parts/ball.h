@@ -190,6 +190,9 @@ public:
    void Translate(const Vertex2D &offset) final;
    Vertex2D GetCenter() const final;
 
+   // Resolves the environment and decal textures: the ball/table images or the renderer's overwrite images (see Renderer::SetBallImageOverride)
+   void ResolveImages();
+
    // IEditable implementation
    void WriteRegDefaults() final;
 
@@ -270,5 +273,4 @@ private:
    ITexManCacheable *m_pinballEnv = nullptr;
    ITexManCacheable *m_pinballDecal = nullptr;
    std::shared_ptr<MeshBuffer> m_meshEdgeBuffer; // Editor wireframe, built on demand
-   bool m_antiStretch = false;
 };

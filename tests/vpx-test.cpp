@@ -14,6 +14,8 @@
 #include "core/vpversion.h"
 #include "renderer/Renderer.h"
 #include "renderer/Texture.h"
+#include "ui/live/ingameui/StartupWizardModel.h"
+#include "input/InputManager.h"
 
 #include "parts/pintable.h"
 #include "utils/BiffReader.h"
@@ -125,7 +127,7 @@ void CaptureRender(const string& tablePath, const string& screenshotPath)
          MESSAGE("Timed out waiting for static prerender accumulation");
       }
       state->captureRequested = true;
-      g_pplayer->m_renderer->m_renderDevice->CaptureScreenshot({ g_pplayer->m_playfieldWnd }, { state->tmpScreenshotPath },
+      g_pplayer->m_renderer->m_renderDevice->CaptureScreenshot({ g_pplayer->m_playfieldWnd }, {}, { state->tmpScreenshotPath },
          [state](bool success)
          {
 #ifdef ENABLE_BGFX
@@ -165,6 +167,11 @@ void ResetVPX()
    settings.SetPlayer_PlayfieldHeight(1080, false);
    settings.SetPlayer_NumberOfTimesToShowTouchMessage(0, false);
    settings.SetPlayer_DisableAO(true, false);
+   // Mark the startup wizard as completed to keep it from opening over play sessions
+   settings.SetPlayer_StartupWizardVersion(VPX::InGameUI::StartupWizardModel::kStartupWizardVersion, false);
+   // Discard the input device automatic layout proposal: it is an interactive dialog that opens over the game when an
+   // unrecognized controller is connected, waiting for user input and polluting the captured frames of the render tests.
+   InputManager::SuppressAutoLayoutProposal(true);
 }
 
 PinTable* CreateTestTable()
@@ -225,6 +232,8 @@ int main(int argc, const char** argv)
    const char* args[] = { "vpx-test", "-ini", iniPath.c_str() };
    cmdLine.ProcessCommandLine(3, args);
    vpx.InitInstance();
+   // Renders must not depend on the desktop: a playfield window losing the focus would pause the game and draw the pause overlay
+   Player::s_ignoreWndFocus = true;
 
    // Initialize the doctest framework and run the tests
    doctest::Context context;

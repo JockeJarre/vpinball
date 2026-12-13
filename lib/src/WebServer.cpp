@@ -186,7 +186,7 @@ void WebServer::Start()
       return;
    }
 
-   // mg_log_set(MG_LL_DEBUG);
+   mg_log_set(MG_LL_ERROR);
 
    const auto addrPropId = Settings::GetRegistry().Register(std::make_unique<VPX::Properties::StringPropertyDef>("Standalone"s, "WebServerAddr"s, ""s, ""s, false, "0.0.0.0"s));
    const auto portPropId = Settings::GetRegistry().Register(std::make_unique<VPX::Properties::IntPropertyDef>("Standalone"s, "WebServerPort"s, ""s, ""s, false, INT_MIN, INT_MAX, 2112));
@@ -644,7 +644,7 @@ void WebServer::LogStream(struct mg_connection *c, struct mg_http_message* hm)
               "Access-Control-Allow-Origin: *\r\n"
               "\r\n");
 
-   c->is_resp = 0;
+   c->pfn_data = NULL; // mark HTTP response as complete (mongoose >= 7.24; was c->is_resp = 0)
 
    {
       std::lock_guard<std::mutex> lock(s_logMutex);

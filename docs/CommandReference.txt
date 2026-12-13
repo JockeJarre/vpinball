@@ -8,7 +8,7 @@ Also see https://docs.orbitalpin.com/welcome for some more detailed help
 As for coding light sequences for original tables, please check this helper app: https://github.com/horseyhorsey/VpLightSequencing
 
 Changelog:
-10.8.1:
+10.9.0:
 - add PreciseGameTime (same as GameTime but using seconds and more precise for better emulation syncronization) to the globals
 - add VPXActionKey to the globals
 - add SoundDone event to Table
@@ -561,6 +561,7 @@ Friction(float) - 0..1
 Damping(float) - 0..1
 *Visible(bool)
 ShowBracket(bool)
+TwoWay(bool) - the gate opens to both sides. 10.9 physics profile: also opens/closes the closed side of a one-way gate at runtime
 CurrentAngle(float) - only readable, it returns the current open angle
 GravityFactor(float) - usually between 1..3
 

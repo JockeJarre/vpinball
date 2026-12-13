@@ -11,6 +11,7 @@
 #include "meshes/ballMesh.h"
 #include "parts/ball.h"
 #include "parts/Collection.h"
+#include "parts/flasher.h"
 #include "parts/light.h"
 #include "parts/pintable.h"
 #include "physics/cabinet/NudgeHandler.h"
@@ -39,8 +40,6 @@
 using namespace Concurrency::diagnostic;
 extern marker_series series;
 #endif
-
-#define MAX_BALL_SHADOW 8
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -84,44 +83,45 @@ Renderer::Renderer(PinTable* const table, VPX::Window* wnd, VideoSyncMode& syncM
 
    // Create the primary view: the playfield window (or the VR headset when playing in VR)
    m_primaryView = std::make_unique<RenderView>(this, RenderView::Kind::Player);
-   m_primaryView->m_outputWnd = m_renderDevice->m_outputWnd[0];
-   m_primaryView->m_renderOverlay3D = true;
-   m_primaryView->m_renderLiveUI = true;
-   m_primaryView->m_runGameLogic = true;
+   m_primaryView->SetOutputWindow(m_renderDevice->m_outputWnd[0]);
+   m_primaryView->SetRenderOverlay3D(true);
+   m_primaryView->SetRenderLiveUI(true);
+   m_primaryView->SetRunGameLogic(true);
    m_activeView = m_primaryView.get();
    m_renderViews.push_back(m_primaryView.get());
 
    RenderView* const view = m_primaryView.get();
+   int renderWidth, renderHeight;
    if (m_stereo3D == STEREO_VR)
    {
       // For VR, renders at the HMD native eye resolution (the desktop display will reuse and scale/stretch it)
-      view->m_renderWidth = g_pplayer->m_vrDevice->GetEyeWidth();
-      view->m_renderHeight = g_pplayer->m_vrDevice->GetEyeHeight();
+      renderWidth = g_pplayer->m_vrDevice->GetEyeWidth();
+      renderHeight = g_pplayer->m_vrDevice->GetEyeHeight();
    }
    else if (m_stereo3D == STEREO_SBS)
    {
       // Side by side fits the 2 views along the output width, so each view is rendered at half the output width
-      view->m_renderWidth = wnd->GetPixelWidth() / 2;
-      view->m_renderHeight = wnd->GetPixelHeight();
+      renderWidth = wnd->GetPixelWidth() / 2;
+      renderHeight = wnd->GetPixelHeight();
    }
    else if (m_stereo3D == STEREO_TB || m_stereo3D == STEREO_INT || m_stereo3D == STEREO_FLIPPED_INT)
    {
       // Top/Bottom (and interlaced) fits the 2 views along the output height, so each view is rendered at half the output height
-      view->m_renderWidth = wnd->GetPixelWidth();
-      view->m_renderHeight = wnd->GetPixelHeight() / 2;
+      renderWidth = wnd->GetPixelWidth();
+      renderHeight = wnd->GetPixelHeight() / 2;
    }
    else
    {
       // Default renders at the output window pixel resolution
-      view->m_renderWidth = wnd->GetPixelWidth();
-      view->m_renderHeight = wnd->GetPixelHeight();
+      renderWidth = wnd->GetPixelWidth();
+      renderHeight = wnd->GetPixelHeight();
    }
-   view->m_renderSourceWidth = wnd->GetPixelWidth();
-   view->m_renderSourceHeight = wnd->GetPixelHeight();
-   const float AAfactor = Settings::GetPlayer_AAFactor_Property()->GetValid(m_table->GetSettings().GetPlayer_AAFactor());
-   view->m_aaFactor = AAfactor;
-   const int renderWidthAA = (int)((float)view->m_renderWidth * AAfactor);
-   const int renderHeightAA = (int)((float)view->m_renderHeight * AAfactor);
+   float AAfactor = Settings::GetPlayer_AAFactor_Property()->GetValid(m_table->GetSettings().GetPlayer_AAFactor());
+   if (m_stereo3D == STEREO_VR && g_pplayer->m_vrDevice->IsFullSceneAAAppliedToSwapchain())
+      AAfactor = 1.f; // Already applied to the XR swapchain size, with the compositor performing the final resample
+   view->SetRenderSize(renderWidth, renderHeight, wnd->GetPixelWidth(), wnd->GetPixelHeight(), AAfactor);
+   const int renderWidthAA = (int)((float)renderWidth * AAfactor);
+   const int renderHeightAA = (int)((float)renderHeight * AAfactor);
 
    m_ancillaryRenderContext = VPXRenderContext2D {
       VPXWindowId::VPXWINDOW_Playfield, 0.f, 0.f, 0, 0.f, 0.f,
@@ -184,60 +184,10 @@ Renderer::Renderer(PinTable* const table, VPX::Window* wnd, VideoSyncMode& syncM
    m_aoDitherSampler = std::make_shared<Sampler>(m_renderDevice, "AO Dither"s, /*m_renderDevice->OrFallback(*/ aoTex /*)*/, true);
    aoTex = nullptr;
 
-   Texture* tableEnv = m_table->GetImage(m_table->m_envImage);
-   std::shared_ptr<const BaseTexture> envTex = /*m_renderDevice->OrFallback(*/
-      tableEnv ? tableEnv->GetRawBitmap(false, 0)
-               : std::shared_ptr<BaseTexture>(BaseTexture::CreateFromFile(g_app->m_fileLocator.GetAppPath(FileLocator::AppSubFolder::Assets, "EnvMap.webp"))) /*)*/;
-#ifdef ENABLE_BGFX
-   // WebGPU can only filter 32 bit float textures with the optional 'float32-filterable' feature, so clamp
-   // extreme HDR environments to FP16 to keep envmap filtering working everywhere
-   if (bgfx::getRendererType() == bgfx::RendererType::Enum::WebGPU)
-   {
-      if (envTex->m_format == BaseTexture::RGB_FP32)
-         envTex = envTex->Convert(BaseTexture::RGB_FP16);
-      else if (envTex->m_format == BaseTexture::RGBA_FP32)
-         envTex = envTex->Convert(BaseTexture::RGBA_FP16);
-   }
-#endif
-   m_envSampler = std::make_shared<Sampler>(m_renderDevice, "Table Env"s, envTex, false);
+   SetupEnvironmentMap();
 
-   PLOGI << "Computing environment map radiance"; // For profiling
-
-   const unsigned int envTexHeight = min(envTex->height(), 256u) / 8;
-   const unsigned int envTexWidth = envTexHeight * 2;
-// DirectX 9 does not support bitwise operation in shader, so radical_inverse is not implemented, and therefore we use the slow CPU path instead of GPU
-// OpenGL ES does not support features used in the irradiance shader, so we use the CPU path for it as well
-// There is a bug when using the Metal shader, so we use the CPU path for it as well (also on the web, where WebGPU may run on Metal and the shader hangs the GPU)
-// On Android VR (Quest), the VR init path leaves m_framePending=true before SubmitRenderFrame can run, so use the CPU path there too.
-#if defined(ENABLE_DX9) || defined(__OPENGLES__) || defined(__APPLE__) || defined(__EMSCRIPTEN__) || (defined(__ANDROID__) && defined(ENABLE_XR))
-   m_envRadianceTexture = EnvmapPrecalc(envTex, envTexWidth, envTexHeight);
-   m_renderDevice->m_texMan.SetDirty(m_envRadianceTexture.get());
-   m_renderDevice->m_basicShader->SetTexture(ShaderUniform::tex_diffuse_env, m_envRadianceTexture.get());
-   m_renderDevice->m_ballShader->SetTexture(ShaderUniform::tex_diffuse_env, m_envRadianceTexture.get());
-#else // Compute radiance on the GPU
-   const colorFormat rad_format = envTex->m_format == BaseTexture::RGB_FP32 ? colorFormat::RGBA32F : colorFormat::RGBA16F;
-   m_envRadianceTexture
-      = new RenderTarget(m_renderDevice, SurfaceType::RT_DEFAULT, "Irradiance"s, envTexWidth, envTexHeight, rad_format, false, 1, "Failed to create irradiance render target");
-   m_renderDevice->ResetRenderState();
-   m_renderDevice->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
-   m_renderDevice->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
-   m_renderDevice->SetRenderTarget("Env Irradiance PreCalc"s, m_envRadianceTexture);
-   m_renderDevice->m_FBShader->SetTechnique(ShaderTechnique::irradiance);
-   m_renderDevice->m_FBShader->SetTexture(ShaderUniform::tex_env, m_envSampler);
-   //m_renderDevice->m_FBShader->SetVector(ShaderUniform::w_h_height, (float)(1.0 / m_envSampler->GetWidth()), (float)(1.0 / m_envSampler->GetHeight()), 1.0f, 1.0f);
-   m_renderDevice->DrawFullscreenTexturedQuad(m_renderDevice->m_FBShader);
-   m_renderDevice->SubmitRenderFrame(); // Force submission as result users do not explicitly declare the dependency on this pass
-   m_renderDevice->m_basicShader->SetTexture(ShaderUniform::tex_diffuse_env, m_envRadianceTexture->GetColorSampler());
-   m_renderDevice->m_ballShader->SetTexture(ShaderUniform::tex_diffuse_env, m_envRadianceTexture->GetColorSampler());
-#endif
-   envTex.reset();
-   PLOGI << "Environment map radiance computed"; // For profiling
-
-   const bool lowDetailBall = (m_table->GetDetailLevel() < 10);
-   std::shared_ptr<IndexBuffer> ballIndexBuffer
-      = std::make_shared<IndexBuffer>(m_renderDevice, lowDetailBall ? basicBallLoNumFaces : basicBallMidNumFaces, lowDetailBall ? basicBallLoIndices : basicBallMidIndices);
-   std::shared_ptr<VertexBuffer> ballVertexBuffer
-      = std::make_shared<VertexBuffer>(m_renderDevice, lowDetailBall ? basicBallLoNumVertices : basicBallMidNumVertices, (const float*)(lowDetailBall ? basicBallLo : basicBallMid));
+   std::shared_ptr<IndexBuffer> ballIndexBuffer = std::make_shared<IndexBuffer>(m_renderDevice, basicBallLoNumFaces, basicBallLoIndices);
+   std::shared_ptr<VertexBuffer> ballVertexBuffer = std::make_shared<VertexBuffer>(m_renderDevice, basicBallLoNumVertices, (const float*)basicBallLo);
    m_ballMeshBuffer = std::make_shared<MeshBuffer>("Ball"s, ballVertexBuffer, ballIndexBuffer, true);
 #ifdef DEBUG_BALL_SPIN
    {
@@ -273,10 +223,12 @@ Renderer::Renderer(PinTable* const table, VPX::Window* wnd, VideoSyncMode& syncM
    m_renderDevice->ResetRenderState();
 #if defined(ENABLE_DX9)
    D3DVIEWPORT9 viewPort;
+   int renderW, renderH;
+   view->GetRenderSize(renderW, renderH);
    viewPort.X = 0;
    viewPort.Y = 0;
-   viewPort.Width = view->m_renderWidth;
-   viewPort.Height = view->m_renderHeight;
+   viewPort.Width = renderW;
+   viewPort.Height = renderH;
    viewPort.MinZ = 0.0f;
    viewPort.MaxZ = 1.0f;
    CHECKD3D(m_renderDevice->GetCoreDevice()->SetViewport(&viewPort));
@@ -294,8 +246,10 @@ Renderer::Renderer(PinTable* const table, VPX::Window* wnd, VideoSyncMode& syncM
 void Renderer::ApplyTableSettings()
 {
    m_stereo3Denabled = true; // m_table->GetSettings().GetPlayer_Stereo3DEnabled();
+   Settings::SetTableOverride_ToneMapper_Default(m_table->GetToneMapper());
    m_toneMapper = GetValidToneMapper(m_table->GetSettings().GetTableOverride_ToneMapper());
    m_HDRforceDisableToneMapper = m_table->GetSettings().GetPlayer_HDRDisableToneMapper();
+   m_HDRHighlightMapping = m_table->GetSettings().GetPlayer_HDRHighlightMapping();
    Settings::SetTableOverride_Exposure_Default(m_table->GetExposure());
    m_exposure = m_table->GetSettings().GetTableOverride_Exposure();
    m_dynamicAO = m_table->GetSettings().GetPlayer_DynamicAO();
@@ -316,10 +270,12 @@ void Renderer::ApplyTableSettings()
    m_ballImage = nullptr;
    m_decalImage = nullptr;
    m_overwriteBallImages = m_table->GetSettings().GetPlayer_OverwriteBallImage();
+   m_ballImagePath = m_table->GetSettings().GetPlayer_BallImage();
+   m_decalImagePath = m_table->GetSettings().GetPlayer_DecalImage();
    if (m_overwriteBallImages)
    {
-      m_ballImage = BaseTexture::CreateFromFile(m_table->GetSettings().GetPlayer_BallImage(), m_table->GetSettings().GetPlayer_MaxTexDimension());
-      m_decalImage = BaseTexture::CreateFromFile(m_table->GetSettings().GetPlayer_DecalImage(), m_table->GetSettings().GetPlayer_MaxTexDimension());
+      m_ballImage = BaseTexture::CreateFromFile(m_ballImagePath, m_table->GetSettings().GetPlayer_MaxTexDimension());
+      m_decalImage = BaseTexture::CreateFromFile(m_decalImagePath, m_table->GetSettings().GetPlayer_MaxTexDimension());
    }
    m_vrApplyColorKey = m_stereo3D == STEREO_VR && m_table->GetSettings().GetPlayerVR_UsePassthroughColor();
    m_visualNudgeStrength = m_table->GetSettings().GetPlayer_NudgeStrength();
@@ -334,10 +290,7 @@ void Renderer::ApplyTableSettings()
    // Cache DMD renderer properties
    for (int profile = 0; profile < (int)std::size(m_dmdUseLegacyRenderer); profile++)
    {
-      m_dmdUseLegacyRenderer[profile] = m_table->GetSettings().GetDMD_ProfileLegacy(profile);
-#if !defined(ENABLE_BGFX)
-      m_dmdUseLegacyRenderer[profile] = false; // Only available for BGFX
-#endif
+      m_dmdUseLegacyRenderer[profile] = m_table->GetSettings().GetDMD_ProfileLegacy(profile); // Only used with BGFX, see IsLegacyDMDRenderer
       m_dmdDotColor[profile] = convertColor(m_table->GetSettings().GetDMD_ProfileDotTint(profile), m_table->GetSettings().GetDMD_ProfileDotBrightness(profile));
       m_dmdDotProperties[profile].x = m_table->GetSettings().GetDMD_ProfileDotSize(profile);
       m_dmdDotProperties[profile].y = m_table->GetSettings().GetDMD_ProfileDotSharpness(profile);
@@ -367,9 +320,49 @@ void Renderer::ApplyTableSettings()
    }
 }
 
+void Renderer::SetupEnvironmentMap()
+{
+   Texture* tableEnv = m_table->GetImage(m_table->m_envImage);
+   std::shared_ptr<const BaseTexture> envTex = /*m_renderDevice->OrFallback(*/
+      tableEnv ? tableEnv->GetRawBitmap(false, 0)
+               : std::shared_ptr<BaseTexture>(BaseTexture::CreateFromFile(g_app->m_fileLocator.GetAppPath(FileLocator::AppSubFolder::Assets, "EnvMap.webp"))) /*)*/;
+#ifdef ENABLE_BGFX
+   // WebGPU can only filter 32 bit float textures with the optional 'float32-filterable' feature, so clamp
+   // extreme HDR environments to FP16 to keep envmap filtering working everywhere
+   if (bgfx::getRendererType() == bgfx::RendererType::Enum::WebGPU)
+   {
+      if (envTex->m_format == BaseTexture::RGB_FP32)
+         envTex = envTex->Convert(BaseTexture::RGB_FP16);
+      else if (envTex->m_format == BaseTexture::RGBA_FP32)
+         envTex = envTex->Convert(BaseTexture::RGBA_FP16);
+   }
+#endif
+   PLOGI << "Computing environment map mipmaps and irradiance"; // For profiling
+   const unsigned int irradianceHeight = max(1u, min(envTex->height(), 256u) / 8);
+   EnvmapPrecalcResult envPrecalc = EnvmapPrecalc(envTex, 2 * irradianceHeight, irradianceHeight);
+   if (!envPrecalc.glossyMips.empty())
+      m_envSampler = std::make_shared<Sampler>(m_renderDevice, "Table Env"s, envPrecalc.glossyMips);
+   else // Not readable on the CPU (not expected): GPU mipmaps (2x2 averages, so the glossy lookup is sharper than intended), no diffuse lighting
+   {
+      PLOGE << "Failed to compute the environment map mipmaps and irradiance";
+      m_envSampler = std::make_shared<Sampler>(m_renderDevice, "Table Env"s, envTex, false);
+      envPrecalc.irradiance = BaseTexture::Create(1, 1, BaseTexture::SRGBA);
+      if (envPrecalc.irradiance)
+         memset(envPrecalc.irradiance->data(), 0, 4);
+   }
+   m_envRadianceTexture = std::move(envPrecalc.irradiance);
+   envPrecalc.glossyMips.clear();
+   m_renderDevice->m_texMan.SetDirty(m_envRadianceTexture.get());
+   m_renderDevice->m_basicShader->SetTexture(ShaderUniform::tex_diffuse_env, m_envRadianceTexture.get());
+   m_renderDevice->m_ballShader->SetTexture(ShaderUniform::tex_diffuse_env, m_envRadianceTexture.get());
+   envTex.reset();
+   PLOGI << "Environment map mipmaps and irradiance computed"; // For profiling
+}
+
 void Renderer::SetTable(PinTable* const table)
 {
    assert(table != nullptr);
+   const Texture* const previousEnvImage = m_table->GetImage(m_table->m_envImage);
    m_table = table;
    m_sceneLighting.SetTable(table);
 
@@ -377,21 +370,62 @@ void Renderer::SetTable(PinTable* const table)
    m_renderableToInit.clear();
    m_renderableToSetup.clear();
 
+   // The shader state (env sampler, table lighting, materials) is table dependent: force its re-evaluation
+   MarkShaderDirty();
+
    // Re-evaluate the cached table settings (they may have been edited during the previous session)
    ApplyTableSettings();
    DisableBallLighting(m_table->GetSettings().GetPlayer_DisableLightingForBalls());
 
    // Static prerendering must be fully re-evaluated for the new table
    for (RenderView* v : m_renderViews)
-   {
-      v->m_isStaticPrepassDirty = true;
-      v->m_staticPrepassAccumCount = 0;
-      v->m_statsDrawnStaticTriangles = 0;
-   }
+      v->ResetStaticPrepass();
 
-   // The environment map sampler and its precomputed radiance are kept: base tables and their
-   // live copies share the same table images (and therefore the same environment map). Rebinding
-   // them will be needed if table switching is extended to unrelated tables.
+   // Rebind the environment map when it differs between the 2 tables: base tables and their live copies share the same
+   // table images, so the swap keeps the computed map, while unrelated tables need the (costly) precomputation to be redone
+   if (m_table->GetImage(m_table->m_envImage) != previousEnvImage)
+      SetupEnvironmentMap();
+}
+
+RenderTarget* Renderer::EnableCaptureAncillaryOutput(VPXWindowId window, int width, int height)
+{
+   assert(VPXWindowId::VPXWINDOW_Backglass <= window && window <= VPXWindowId::VPXWINDOW_Topper);
+   static std::array<string, 3> hdrRTNames = { "BackglassBackBuffer"s, "ScoreViewBackBuffer"s, "TopperBackBuffer"s };
+   width = clamp(width, 1, 8192);
+   height = clamp(height, 1, 8192);
+   std::unique_ptr<RenderTarget>& captureRT = m_captureAncillaryRT[window];
+   if (captureRT == nullptr || captureRT->GetWidth() != width || captureRT->GetHeight() != height)
+      captureRT = std::make_unique<RenderTarget>(m_renderDevice, SurfaceType::RT_DEFAULT, hdrRTNames[window - VPXWindowId::VPXWINDOW_Backglass] + ".Capture"s, width, height,
+         colorFormat::RGBA8, false, 1, "Fatal Error: unable to create ancillary capture render target");
+   return captureRT.get();
+}
+
+RenderTarget* Renderer::EnableCapturePlayfieldOutput(int width, int height, const int uiRotationQuarterTurns)
+{
+   if (width <= 0)
+      width = m_renderDevice->m_outputWnd[0]->GetPixelWidth();
+   if (height <= 0)
+      height = m_renderDevice->m_outputWnd[0]->GetPixelHeight();
+   width = clamp(width, 1, 8192);
+   height = clamp(height, 1, 8192);
+   if (m_capturePlayfieldRT == nullptr || m_capturePlayfieldRT->GetWidth() != width || m_capturePlayfieldRT->GetHeight() != height)
+      m_capturePlayfieldRT = std::make_unique<RenderTarget>(m_renderDevice, SurfaceType::RT_DEFAULT, "Playfield.Capture"s, width, height, colorFormat::RGBA8, false, 1,
+         "Fatal Error: unable to create playfield capture render target");
+   m_primaryView->SetOutputRenderTarget(m_capturePlayfieldRT.get());
+   m_primaryView->SetRenderLiveUI(false);
+
+   // The captured scene renders offscreen while the physical playfield window hosts the progress UI.
+   // Keep these as separate views: the scene orientation follows the table/capture setup, the progress
+   // UI orientation follows the application presentation setup that started the capture.
+   if (m_captureUIView == nullptr)
+   {
+      m_captureUIView = std::make_unique<RenderView>(this, RenderView::Kind::CaptureProgress);
+      m_captureUIView->SetOutputWindow(m_renderDevice->m_outputWnd[0]);
+      m_captureUIView->SetRenderScene(false);
+      m_renderViews.push_back(m_captureUIView.get());
+   }
+   m_captureUIView->SetFixedOutputOrientation(uiRotationQuarterTurns);
+   return m_capturePlayfieldRT.get();
 }
 
 Renderer::~Renderer()
@@ -404,12 +438,11 @@ Renderer::~Renderer()
    m_ballTrailMeshBuffer = nullptr;
    delete m_tonemapLUT;
    for (int window = 0; window <= VPXWindowId::VPXWINDOW_Topper; window++)
+   {
       m_ancillaryWndHdrRT[window] = nullptr;
-#if defined(ENABLE_DX9) || defined(__OPENGLES__) || defined(__APPLE__) || defined(__EMSCRIPTEN__) || (defined(__ANDROID__) && defined(ENABLE_XR))
+      m_ancillaryWndSdrRT[window] = nullptr;
+   }
    m_envRadianceTexture.reset();
-#else
-   delete m_envRadianceTexture;
-#endif
    m_ballEnvSampler = nullptr;
    m_envSampler = nullptr;
    m_aoDitherSampler = nullptr;
@@ -420,6 +453,9 @@ Renderer::~Renderer()
    m_deadViews.clear();
    m_renderViews.clear();
    m_activeView = nullptr;
+   for (int window = 0; window <= VPXWindowId::VPXWINDOW_Topper; window++)
+      m_captureAncillaryRT[window] = nullptr;
+   m_capturePlayfieldRT = nullptr;
    delete m_renderDevice;
 }
 
@@ -435,13 +471,6 @@ Renderer::SceneLighting::SceneLighting(PinTable* const table)
 
 void Renderer::SceneLighting::Update()
 {
-#ifndef ENABLE_BGFX
-   if (g_app->m_bgles) // Overriden from command line
-   {
-      m_emissionScale = g_app->m_fgles;
-      return;
-   }
-#endif
    switch (m_mode)
    {
    case Mode::Table: m_emissionScale = m_table->m_globalEmissionScale; break;
@@ -493,392 +522,351 @@ void Renderer::DisableBallLighting(bool disableLightingForBalls)
    m_renderDevice->m_ballShader->SetVector(ShaderUniform::w_h_disableLighting, prev.x, prev.y, disableLightingForBalls ? 1.f : 0.f, prev.w);
 }
 
-std::shared_ptr<BaseTexture> Renderer::EnvmapPrecalc(const std::shared_ptr<const BaseTexture>& envTex, const unsigned int rad_env_xres, const unsigned int rad_env_yres)
+namespace
 {
-   const void* __restrict envmap = envTex->datac();
-   const unsigned int env_xres = envTex->width();
-   const unsigned int env_yres = envTex->height();
-   BaseTexture::Format env_format = envTex->m_format;
-   assert(env_format != BaseTexture::BW && env_format != BaseTexture::SRGB565); // Unsupported by the sampling below, not expected for environment images
-   // Float result for HDR environments (alpha dropped), sRGB for LDR ones
-   const BaseTexture::Format rad_format = (env_format == BaseTexture::RGB_FP16 || env_format == BaseTexture::RGBA_FP16) ? BaseTexture::RGB_FP16
-      : (env_format == BaseTexture::RGB_FP32 || env_format == BaseTexture::RGBA_FP32)                                   ? BaseTexture::RGB_FP32
-                                                                                                                        : BaseTexture::SRGB;
-   std::shared_ptr<BaseTexture> radTex = BaseTexture::Create(rad_env_xres, rad_env_yres, rad_format);
-   uint8_t* const __restrict rad_envmap = static_cast<uint8_t*>(radTex->data());
-   bool free_envmap = false;
+// One level of the environment map mip chain while it is computed: linear RGB floats, equirectangular (texel (x, y) of a w x h
+// level looks in the direction of longitude (x + 0.5) / w * 2 PI + PI and colatitude (y + 0.5) / h * PI, see ray_to_equirectangular_uv)
+struct EnvLevel
+{
+   unsigned int w = 0, h = 0;
+   vector<float> rgb;
+};
 
-#define PREFILTER_ENVMAP_DIFFUSE
-#ifdef PREFILTER_ENVMAP_DIFFUSE
-   // pre-filter envmap with a gauss (separable/two passes: x and y)
-   //!!! not correct to pre-filter like this, but barely visible in the end, and helps to keep number of samples low (otherwise one would have to use >64k samples instead of 4k!)
-   if ((env_format == BaseTexture::RGB_FP16 || env_format == BaseTexture::RGB_FP32 || env_format == BaseTexture::RGBA_FP16 || env_format == BaseTexture::RGBA_FP32) && env_xres > 64)
+// Decodes row y of an image to linear RGB floats
+void DecodeEnvRow(const BaseTexture& tex, const unsigned int y, float* const __restrict out)
+{
+   const unsigned int w = tex.width();
+   const uint8_t* const __restrict row = static_cast<const uint8_t*>(tex.datac()) + static_cast<size_t>(y) * tex.pitch();
+   const uint16_t* const __restrict row16 = reinterpret_cast<const uint16_t*>(row);
+   const float* const __restrict row32 = reinterpret_cast<const float*>(row);
+   const unsigned int stride = (tex.m_format == BaseTexture::RGBA || tex.m_format == BaseTexture::SRGBA || tex.m_format == BaseTexture::RGBA_FP16 || tex.m_format == BaseTexture::RGBA_FP32) ? 4 : 3;
+   for (unsigned int x = 0; x < w; ++x)
    {
-      const unsigned int env_stride = (env_format == BaseTexture::RGBA_FP16 || env_format == BaseTexture::RGBA_FP32) ? 4 : 3; // Alpha is skipped, the filtered result is RGB_FP32
-      const bool env_fp16 = (env_format == BaseTexture::RGB_FP16 || env_format == BaseTexture::RGBA_FP16);
-      const float scale_factor = (float)env_xres * (float)(1.0 / 64.);
-      const int xs = (int)(scale_factor * 0.5f + 0.5f);
-      void* const __restrict envmap2 = malloc(env_xres * env_yres * (3 * 4));
-      void* const __restrict envmap3 = malloc(env_xres * env_yres * (3 * 4));
-      const float sigma = (scale_factor - 1.f) * 0.25f;
-      float* const __restrict weights = (float*)malloc((xs * 2 + 1) * 4);
-      for (int x = 0; x < (xs * 2 + 1); ++x)
-         weights[x] = (1.f / sqrtf((float)(2. * M_PI) * sigma * sigma)) * expf(-(float)((x - xs) * (x - xs)) / (2.f * sigma * sigma));
-
-      // x-pass:
-
-      for (int y = 0; y < (int)env_yres; ++y)
+      float* const __restrict o = out + x * 3;
+      switch (tex.m_format)
       {
-         const int yoffs = y * env_xres * env_stride;
-         for (int x = 0; x < (int)env_xres; ++x)
-         {
-            float sum_r = 0.f, sum_g = 0.f, sum_b = 0.f, sum_w = 0.f;
-            for (int xt2 = 0; xt2 <= xs * 2; ++xt2)
-            {
-               int xt = xt2 + (x - xs);
-               if (xt < 0)
-                  xt += env_xres;
-               else if (xt >= (int)env_xres)
-                  xt -= env_xres;
-               const float w = weights[xt2];
-               const unsigned int offs = xt * env_stride + yoffs;
-               if (env_fp16)
-               {
-                  sum_r += half2float(((const uint16_t*)envmap)[offs]) * w;
-                  sum_g += half2float(((const uint16_t*)envmap)[offs + 1]) * w;
-                  sum_b += half2float(((const uint16_t*)envmap)[offs + 2]) * w;
-               }
-               else
-               {
-                  sum_r += ((const float*)envmap)[offs] * w;
-                  sum_g += ((const float*)envmap)[offs + 1] * w;
-                  sum_b += ((const float*)envmap)[offs + 2] * w;
-               }
-               sum_w += w;
-            }
-
-            const unsigned int offs = (x + y * env_xres) * 3;
-            const float inv_sum = 1.0f / sum_w;
-            ((float*)envmap2)[offs] = sum_r * inv_sum;
-            ((float*)envmap2)[offs + 1] = sum_g * inv_sum;
-            ((float*)envmap2)[offs + 2] = sum_b * inv_sum;
-         }
+      case BaseTexture::BW: o[0] = o[1] = o[2] = static_cast<float>(row[x]) * (float)(1.0 / 255.0); break;
+      case BaseTexture::BW_FP32: o[0] = o[1] = o[2] = row32[x]; break;
+      case BaseTexture::RGB:
+      case BaseTexture::RGBA:
+         for (unsigned int c = 0; c < 3; ++c)
+            o[c] = static_cast<float>(row[x * stride + c]) * (float)(1.0 / 255.0);
+         break;
+      case BaseTexture::SRGB:
+      case BaseTexture::SRGBA:
+         for (unsigned int c = 0; c < 3; ++c)
+            o[c] = InvsRGB8(row[x * stride + c]);
+         break;
+      case BaseTexture::SRGB565:
+      {
+         const unsigned int v = row16[x], r = v >> 11, g = (v >> 5) & 63u, b = v & 31u;
+         o[0] = InvsRGB8(static_cast<uint8_t>((r << 3) | (r >> 2)));
+         o[1] = InvsRGB8(static_cast<uint8_t>((g << 2) | (g >> 4)));
+         o[2] = InvsRGB8(static_cast<uint8_t>((b << 3) | (b >> 2)));
+         break;
       }
-
-      // y-pass:
-
-      for (int y = 0; y < (int)env_yres; ++y)
-         for (int x = 0; x < (int)env_xres; ++x)
-         {
-            float sum_r = 0.f, sum_g = 0.f, sum_b = 0.f, sum_w = 0.f;
-            const int yt_end = min(y + xs, (int)env_yres - 1) - (y - xs);
-            int offs = x * 3 + max(y - xs, 0) * (env_xres * 3);
-            for (int yt = max(y - xs, 0) - (y - xs); yt <= yt_end; ++yt, offs += env_xres * 3)
-            {
-               const float w = weights[yt];
-               sum_r += ((float*)envmap2)[offs] * w;
-               sum_g += ((float*)envmap2)[offs + 1] * w;
-               sum_b += ((float*)envmap2)[offs + 2] * w;
-               sum_w += w;
-            }
-
-            offs = (x + y * env_xres) * 3;
-            const float inv_sum = 1.0f / sum_w;
-            ((float*)envmap3)[offs] = sum_r * inv_sum;
-            ((float*)envmap3)[offs + 1] = sum_g * inv_sum;
-            ((float*)envmap3)[offs + 2] = sum_b * inv_sum;
-         }
-
-      envmap = envmap3;
-      env_format = BaseTexture::RGB_FP32;
-      free(envmap2);
-      free(weights);
-      free_envmap = true;
+      case BaseTexture::RGB_FP16:
+      case BaseTexture::RGBA_FP16:
+         for (unsigned int c = 0; c < 3; ++c)
+            o[c] = half2float(row16[x * stride + c]);
+         break;
+      case BaseTexture::RGB_FP32:
+      case BaseTexture::RGBA_FP32:
+         for (unsigned int c = 0; c < 3; ++c)
+            o[c] = row32[x * stride + c];
+         break;
+      default: assert(!"unknown format"); o[0] = o[1] = o[2] = 0.f; break;
+      }
    }
-#endif
+}
 
-   // brute force sampling over hemisphere for each normal direction of the to-be-(ir)radiance-baked environment
-   // not the fastest solution, could do a "cosine convolution" over the picture instead (where also just 1024 or x samples could be used per pixel)
-   //!! (note though that even 4096 samples can be too low if very bright spots (i.e. sun) in the image! see Delta_2k.hdr -> thus pre-filter enabled above!)
-   // but with this implementation one can also have custom maps/LUTs for glossy, etc. later-on
+// Encodes a row of linear RGB floats to RGBA, SRGBA, RGBA_FP16 or RGBA_FP32 (opaque)
+void EncodeEnvRow(const float* const __restrict in, const unsigned int w, const BaseTexture::Format format, uint8_t* const __restrict out)
+{
+   for (unsigned int x = 0; x < w; ++x)
    {
-      progschj::ThreadPool pool(g_app->GetLogicalNumberOfProcessors());
-
-      for (unsigned int y = 0; y < rad_env_yres; ++y)
+      const float* const __restrict i = in + x * 3;
+      switch (format)
       {
-         pool.enqueue_block(
-            [y, rad_envmap, rad_format, rad_env_xres, rad_env_yres, envmap, env_format, env_xres, env_yres]
+      case BaseTexture::RGBA:
+         for (unsigned int c = 0; c < 3; ++c)
+            out[x * 4 + c] = static_cast<uint8_t>(clamp(i[c] * 255.f + 0.5f, 0.f, 255.f));
+         out[x * 4 + 3] = 255;
+         break;
+      case BaseTexture::SRGBA:
+         for (unsigned int c = 0; c < 3; ++c)
+            out[x * 4 + c] = sRGB8(clamp(i[c], 0.f, 1.f));
+         out[x * 4 + 3] = 255;
+         break;
+      case BaseTexture::RGBA_FP16:
+         for (unsigned int c = 0; c < 3; ++c)
+            reinterpret_cast<uint16_t*>(out)[x * 4 + c] = float2half_noLUT(i[c]);
+         reinterpret_cast<uint16_t*>(out)[x * 4 + 3] = float2half_noLUT(1.f);
+         break;
+      case BaseTexture::RGBA_FP32:
+         for (unsigned int c = 0; c < 3; ++c)
+            reinterpret_cast<float*>(out)[x * 4 + c] = i[c];
+         reinterpret_cast<float*>(out)[x * 4 + 3] = 1.f;
+         break;
+      default: assert(!"unsupported format"); break;
+      }
+   }
+}
+
+std::shared_ptr<BaseTexture> EncodeEnvLevel(const EnvLevel& level, const BaseTexture::Format format)
+{
+   std::shared_ptr<BaseTexture> tex = BaseTexture::Create(level.w, level.h, format);
+   if (tex == nullptr)
+      return nullptr;
+   for (unsigned int y = 0; y < level.h; ++y)
+      EncodeEnvRow(level.rgb.data() + static_cast<size_t>(y) * level.w * 3, level.w, format, static_cast<uint8_t*>(tex->data()) + static_cast<size_t>(y) * tex->pitch());
+   return tex;
+}
+
+// 2x2 average (size rounded down, at least 1, as the GPU mip chains)
+EnvLevel DownsampleEnvLevel(const EnvLevel& src)
+{
+   EnvLevel dst;
+   dst.w = max(1u, src.w / 2);
+   dst.h = max(1u, src.h / 2);
+   dst.rgb.resize(static_cast<size_t>(dst.w) * dst.h * 3);
+   for (unsigned int y = 0; y < dst.h; ++y)
+   {
+      const float* const r0 = src.rgb.data() + static_cast<size_t>(min(2 * y, src.h - 1)) * src.w * 3;
+      const float* const r1 = src.rgb.data() + static_cast<size_t>(min(2 * y + 1, src.h - 1)) * src.w * 3;
+      for (unsigned int x = 0; x < dst.w; ++x)
+      {
+         const unsigned int x0 = min(2 * x, src.w - 1) * 3, x1 = min(2 * x + 1, src.w - 1) * 3;
+         for (unsigned int c = 0; c < 3; ++c)
+            dst.rgb[(static_cast<size_t>(y) * dst.w + x) * 3 + c] = 0.25f * ((r0[x0 + c] + r0[x1 + c]) + (r1[x0 + c] + r1[x1 + c]));
+      }
+   }
+   return dst;
+}
+
+// Integrates src over a Phong lobe of the given power, cos(angle to the lobe axis)^power, around the direction of each texel of dst.
+// The integral is over directions (texels weighted by their solid angle), so the result is right over the whole sphere, poles included.
+void PrefilterEnvLevel(const EnvLevel& src, EnvLevel& dst, const float power, progschj::ThreadPool& pool)
+{
+   vector<float> rowSin(src.h), rowCos(src.h), colSin(src.w), colCos(src.w);
+   for (unsigned int j = 0; j < src.h; ++j)
+   {
+      const float theta = ((float)j + 0.5f) / (float)src.h * (float)M_PI;
+      rowSin[j] = sinf(theta);
+      rowCos[j] = cosf(theta);
+   }
+   for (unsigned int i = 0; i < src.w; ++i)
+   {
+      const float phi = ((float)i + 0.5f) / (float)src.w * (float)(2.0 * M_PI) + (float)M_PI;
+      colSin[i] = sinf(phi);
+      colCos[i] = cosf(phi);
+   }
+   // Directions whose weight is below 1e-3 are skipped: they are further than alpha from the lobe axis
+   const float cosAlpha = expf(logf(1e-3f) / power);
+   const float alpha = acosf(cosAlpha);
+   for (unsigned int y = 0; y < dst.h; ++y)
+   {
+      pool.enqueue_block(
+         [&src, &dst, &rowSin, &rowCos, &colSin, &colCos, power, cosAlpha, alpha, y]
+         {
+            set_denormals_flush_to_zero_once();
+            const float theta = ((float)y + 0.5f) / (float)dst.h * (float)M_PI;
+            const float sT = sinf(theta), cT = cosf(theta);
+            const int j0 = max(0, static_cast<int>(floorf((theta - alpha) * ((float)src.h * (float)(1.0/M_PI)) - 0.5f)));
+            const int j1 = min(static_cast<int>(src.h) - 1, static_cast<int>(ceilf((theta + alpha) * ((float)src.h * (float)(1.0/M_PI)) - 0.5f)));
+            for (unsigned int x = 0; x < dst.w; ++x)
             {
-               set_denormals_flush_to_zero_once(); // to avoid slowdown due to denormals
-               for (unsigned int x = 0; x < rad_env_xres; ++x)
+               const float phi = ((float)x + 0.5f) / (float)dst.w * (float)(2.0 * M_PI) + (float)M_PI;
+               const float rx = sT * cosf(phi), ry = sT * sinf(phi), rz = cT;
+               const float center = ((float)x + 0.5f) * (float)src.w / (float)dst.w - 0.5f; // Source column of the lobe axis
+               float sum_r = 0.f, sum_g = 0.f, sum_b = 0.f, sum_w = 0.f;
+               for (int j = j0; j <= j1; ++j)
                {
-                  // transfo from envmap to normal direction, at the texel center where the shaders look it up
-                  const float phi = ((float)x + 0.5f) / (float)rad_env_xres * (float)(2.0 * M_PI) + (float)M_PI;
-                  const float theta = ((float)y + 0.5f) / (float)rad_env_yres * (float)M_PI;
-                  const Vertex3Ds n(sinf(theta) * cosf(phi), sinf(theta) * sinf(phi), cosf(theta));
-
-                  // draw x samples over hemisphere and collect cosine weighted environment map samples
-                  float sum_r = 0.f, sum_g = 0.f, sum_b = 0.f;
-
-                  constexpr unsigned int num_samples = 4096;
-                  for (unsigned int s = 0; s < num_samples; ++s)
+                  const float sj = rowSin[j], cj = rowCos[j];
+                  // Columns of row j within alpha of the axis: cos(longitude difference) >= (cos(alpha) - cj cT) / (sj sT)
+                  int i0 = 0, i1 = static_cast<int>(src.w) - 1;
+                  const float den = sj * sT;
+                  if (den > 1e-6f)
                   {
-                  //!! discard directions pointing below the playfield?? or give them another "average playfield" color??
-#define USE_ENVMAP_PRECALC_COSINE
-#ifndef USE_ENVMAP_PRECALC_COSINE
-                     //!! as we do not use importance sampling on the environment, just not being smart -could- be better for high frequency environments
-                     Vertex3Ds l = sphere_sample((float)s * (float)(1.0 / num_samples), radical_inverse(s)); // QMC hammersley point set
-                     float NdotL = l.Dot(n);
-                     if (NdotL < 0.0f) // flip if on backside of hemisphere
+                     const float c = (cosAlpha - cj * cT) / den;
+                     if (c >= 1.f)
+                        continue;
+                     if (c > -1.f)
                      {
-                        NdotL = -NdotL;
-                        l = -l;
+                        const float half = acosf(c) * ((float)src.w * (float)(1.0/(2.0 * M_PI)));
+                        const int a = static_cast<int>(ceilf(center - half)), b = static_cast<int>(floorf(center + half));
+                        if (b - a + 1 < static_cast<int>(src.w))
+                        {
+                           i0 = a;
+                           i1 = b;
+                        }
                      }
-#else
-                     //Vertex3Ds cos_hemisphere_sample(const Vertex3Ds &normal, Vertex2D uv) { float theta = (float)(2.*M_PI) * uv.x; uv.y = 2.f * uv.y - 1.f; Vertex3Ds spherePoint(sqrt(1.f - uv.y * uv.y) * Vertex2D(cosf(theta), sinf(theta)), uv.y); return normalize(normal + spherePoint); }
-                     const Vertex3Ds l = rotate_to_vector_upper(cos_hemisphere_sample((float)s * (float)(1.0 / num_samples), radical_inverse(s)), n); // QMC hammersley point set
-#endif
-                     // transfo from light direction to envmap
-                     // approximations seem to be good enough!
-                     const float u = atan2_approx_div2PI(l.y, l.x) + 0.5f; //atan2f(l.y, l.x) * (float)(0.5 / M_PI) + 0.5f;
-                     const float v = acos_approx_divPI(l.z); //acosf(l.z) * (float)(1.0 / M_PI);
-
-                     float r, g, b;
-                     unsigned int offs = (int)(u * (float)env_xres) + (int)(v * (float)env_yres) * env_xres;
-                     if (offs >= env_yres * env_xres)
-                        offs = 0;
-                     switch (env_format)
-                     {
-                     case BaseTexture::RGB_FP16:
-                     {
-                        r = half2float(((const uint16_t*)envmap)[offs * 3]);
-                        g = half2float(((const uint16_t*)envmap)[offs * 3 + 1]);
-                        b = half2float(((const uint16_t*)envmap)[offs * 3 + 2]);
-                        break;
-                     }
-                     case BaseTexture::RGBA_FP16:
-                     {
-                        r = half2float(((const uint16_t*)envmap)[offs * 4]);
-                        g = half2float(((const uint16_t*)envmap)[offs * 4 + 1]);
-                        b = half2float(((const uint16_t*)envmap)[offs * 4 + 2]);
-                        break;
-                     }
-                     case BaseTexture::RGB_FP32:
-                     {
-                        r = ((const float*)envmap)[offs * 3];
-                        g = ((const float*)envmap)[offs * 3 + 1];
-                        b = ((const float*)envmap)[offs * 3 + 2];
-                        break;
-                     }
-                     case BaseTexture::RGBA_FP32:
-                     {
-                        r = ((const float*)envmap)[offs * 4];
-                        g = ((const float*)envmap)[offs * 4 + 1];
-                        b = ((const float*)envmap)[offs * 4 + 2];
-                        break;
-                     }
-                     case BaseTexture::RGB:
-                     {
-                        r = (float)((const uint8_t*)envmap)[offs * 3] * (float)(1.0 / 255.0);
-                        g = (float)((const uint8_t*)envmap)[offs * 3 + 1] * (float)(1.0 / 255.0);
-                        b = (float)((const uint8_t*)envmap)[offs * 3 + 2] * (float)(1.0 / 255.0);
-                        break;
-                     }
-                     case BaseTexture::RGBA:
-                     {
-                        const uint32_t rgb = ((const uint32_t*)envmap)[offs]; // bytes are ordered R, G, B, A
-                        r = (float)(rgb & 0x000000FF) * (float)(1.0 / 255.0);
-                        g = (float)(rgb & 0x0000FF00) * (float)(1.0 / 65280.0);
-                        b = (float)(rgb & 0x00FF0000) * (float)(1.0 / 16711680.0);
-                        break;
-                     }
-                     case BaseTexture::SRGB:
-                     {
-                        r = invGammaApprox((float)((const uint8_t*)envmap)[offs * 3] * (float)(1.0 / 255.0));
-                        g = invGammaApprox((float)((const uint8_t*)envmap)[offs * 3 + 1] * (float)(1.0 / 255.0));
-                        b = invGammaApprox((float)((const uint8_t*)envmap)[offs * 3 + 2] * (float)(1.0 / 255.0));
-                        break;
-                     }
-                     case BaseTexture::SRGBA:
-                     {
-                        const uint32_t rgb = ((const uint32_t*)envmap)[offs]; // bytes are ordered R, G, B, A
-                        r = invGammaApprox((float)(rgb & 0x000000FF) * (float)(1.0 / 255.0));
-                        g = invGammaApprox((float)(rgb & 0x0000FF00) * (float)(1.0 / 65280.0));
-                        b = invGammaApprox((float)(rgb & 0x00FF0000) * (float)(1.0 / 16711680.0));
-                        break;
-                     }
-                     default: assert(!"unknown env_format"); break;
-                     }
-#ifndef USE_ENVMAP_PRECALC_COSINE
-                     sum_r += r * NdotL;
-                     sum_g += g * NdotL;
-                     sum_b += b * NdotL;
-#else
-                     sum_r += r;
-                     sum_g += g;
-                     sum_b += b;
-#endif
                   }
-
-
-               // average all samples
-#ifndef USE_ENVMAP_PRECALC_COSINE
-                  sum_r *= (float)(2.0 / num_samples); // pre-divides by PI for final radiance/color lookup in shader
-                  sum_g *= (float)(2.0 / num_samples);
-                  sum_b *= (float)(2.0 / num_samples);
-#else
-                  sum_r *= (float)(1.0 / num_samples); // pre-divides by PI for final radiance/color lookup in shader
-                  sum_g *= (float)(1.0 / num_samples);
-                  sum_b *= (float)(1.0 / num_samples);
-#endif
-                  const unsigned int offs = (y * rad_env_xres + x) * 3;
-                  switch (rad_format)
+                  else if (cj * cT <= cosAlpha)
+                     continue;
+                  const float* const srcRow = src.rgb.data() + static_cast<size_t>(j) * src.w * 3;
+                  for (int i = i0; i <= i1; ++i)
                   {
-                  case BaseTexture::RGB_FP16:
-                  {
-                     ((uint16_t*)rad_envmap)[offs] = float2half_noLUT(sum_r);
-                     ((uint16_t*)rad_envmap)[offs + 1] = float2half_noLUT(sum_g);
-                     ((uint16_t*)rad_envmap)[offs + 2] = float2half_noLUT(sum_b);
-                     break;
-                  }
-                  case BaseTexture::RGB_FP32:
-                  {
-                     ((float*)rad_envmap)[offs] = sum_r;
-                     ((float*)rad_envmap)[offs + 1] = sum_g;
-                     ((float*)rad_envmap)[offs + 2] = sum_b;
-                     break;
-                  }
-                  case BaseTexture::SRGB:
-                  {
-                     rad_envmap[offs] = (uint8_t)clamp(gammaApprox(sum_r) * 255.f, 0.f, 255.f);
-                     rad_envmap[offs + 1] = (uint8_t)clamp(gammaApprox(sum_g) * 255.f, 0.f, 255.f);
-                     rad_envmap[offs + 2] = (uint8_t)clamp(gammaApprox(sum_b) * 255.f, 0.f, 255.f);
-                     break;
-                  }
-                  default: assert(!"unknown rad_format"); break;
+                     const int iw = i < 0 ? i + static_cast<int>(src.w) : i >= static_cast<int>(src.w) ? i - static_cast<int>(src.w) : i;
+                     const float d = sj * (colCos[iw] * rx + colSin[iw] * ry) + cj * rz;
+                     if (d <= cosAlpha)
+                        continue;
+                     const float w = (power == 1.f ? d : exp2f(power * log2f(d))) * sj; // Lobe weight times solid angle of the texel
+                     sum_r += srcRow[iw * 3 + 0] * w;
+                     sum_g += srcRow[iw * 3 + 1] * w;
+                     sum_b += srcRow[iw * 3 + 2] * w;
+                     sum_w += w;
                   }
                }
-            });
-      }
+               float* const o = dst.rgb.data() + (static_cast<size_t>(y) * dst.w + x) * 3;
+               if (sum_w > 0.f)
+               {
+                  const float inv = 1.f / sum_w;
+                  o[0] = sum_r * inv;
+                  o[1] = sum_g * inv;
+                  o[2] = sum_b * inv;
+               }
+               else // No source texel within the lobe (not expected, the lobes span more than a source texel): nearest one
+               {
+                  const unsigned int j = min(static_cast<unsigned int>(theta * ((float)src.h * (float)(1.0/M_PI))), src.h - 1);
+                  const unsigned int i = static_cast<unsigned int>(center + 0.5f) % src.w;
+                  memcpy(o, src.rgb.data() + (static_cast<size_t>(j) * src.w + i) * 3, 3 * sizeof(float));
+               }
+            }
+         });
+   }
+   pool.wait_until_empty();
+   pool.wait_until_nothing_in_flight();
+}
+}
 
-      pool.wait_until_empty();
-      pool.wait_until_nothing_in_flight();
+// The glossy lookup (DoEnvmapGlossy) reads the Blinn-Phong power n at the level of height h = 2 sqrt((n+1)/3), one level finer than
+// the box filtered chain it formerly read, so the stored lobes are sampled finely enough for the bilinear lookup. Level k, of height
+// H/2^k, thus stores the lobe of power n = 0.75 (H/2^k)^2 - 1, approximated as a Phong lobe of power n/4 around the reflection vector.
+// Only the levels the lookup can reach are prefiltered (n is at most 2048, read at height ~52), the finer ones are 2x2 averages.
+// The diffuse irradiance is the same convolution with the cosine lobe (power 1, the hemisphere around the normal), from the 2x2
+// averaged level of height 32 (or the irradiance height if larger): finer details do not show through such a wide lobe.
+Renderer::EnvmapPrecalcResult Renderer::EnvmapPrecalc(const std::shared_ptr<const BaseTexture>& envTex, const unsigned int irradianceWidth, const unsigned int irradianceHeight)
+{
+   if (envTex == nullptr || envTex->datac() == nullptr || envTex->width() == 0 || envTex->height() == 0 || irradianceWidth == 0 || irradianceHeight == 0)
+      return {};
+   const BaseTexture::Format srcFormat = envTex->m_format;
+   const BaseTexture::Format format = (srcFormat == BaseTexture::RGB_FP32 || srcFormat == BaseTexture::RGBA_FP32 || srcFormat == BaseTexture::BW_FP32) ? BaseTexture::RGBA_FP32
+      : (srcFormat == BaseTexture::RGB_FP16 || srcFormat == BaseTexture::RGBA_FP16)                                                                   ? BaseTexture::RGBA_FP16
+      : BaseTexture::IsLinearFormat(srcFormat)                                                                                                       ? BaseTexture::RGBA
+                                                                                                                                                      : BaseTexture::SRGBA;
+   const unsigned int W = envTex->width(), H = envTex->height();
+   const unsigned int numLevels = static_cast<unsigned int>(std::bit_width(max(W, H)));
+   constexpr unsigned int maxPrefilteredHeight = 128;
+   // Power of the Phong lobe stored at level k (not below the one of VPX roughness 0: the lookup does not read the levels coarser than height 2)
+   const auto levelPower = [H](const unsigned int k)
+   {
+      const float h = (float)H / (float)(1u << k);
+      return max(0.75f * h * h - 1.f, 2.f) * 0.25f;
+   };
+   // 2x2 averaged level the irradiance is computed from (level heights are H >> k, at least 1)
+   unsigned int irradianceSource = 0;
+   while (irradianceSource + 1 < numLevels && max(1u, H >> irradianceSource) > max(32u, irradianceHeight))
+      ++irradianceSource;
+
+   EnvmapPrecalcResult result;
+   result.glossyMips.reserve(numLevels);
+   vector<EnvLevel> levels(numLevels); // Linear 2x2 averaged levels (level 0 only decoded if level 1 or the irradiance is computed from it)
+
+   // Level 0 is the image itself, used as is if it already has the 4 channel format of the chain (its alpha is not read), else
+   // converted to it. It is also averaged into level 1.
+   std::shared_ptr<BaseTexture> level0;
+   uint8_t* level0Data = nullptr;
+   if (srcFormat != format)
+   {
+      level0 = BaseTexture::Create(W, H, format);
+      if (level0 == nullptr)
+         return {};
+      level0Data = static_cast<uint8_t*>(level0->data());
+   }
+   const auto encodeLevel0Row = [&](const float* const row, const unsigned int y)
+   {
+      if (level0Data)
+         EncodeEnvRow(row, W, format, level0Data + static_cast<size_t>(y) * level0->pitch());
+   };
+   if (max(1u, H / 2) <= maxPrefilteredHeight || irradianceSource == 0 || numLevels == 1) // Level 0 is a source (of level 1 if prefiltered: H / 2, as odd heights like 257 round down)
+   {
+      levels[0].w = W;
+      levels[0].h = H;
+      levels[0].rgb.resize(static_cast<size_t>(W) * H * 3);
+      for (unsigned int y = 0; y < H; ++y)
+      {
+         float* const row = levels[0].rgb.data() + static_cast<size_t>(y) * W * 3;
+         DecodeEnvRow(*envTex, y, row);
+         encodeLevel0Row(row, y);
+      }
+      if (numLevels > 1)
+         levels[1] = DownsampleEnvLevel(levels[0]);
+   }
+   else // Large image: decoded 2 rows at a time
+   {
+      EnvLevel& l1 = levels[1];
+      l1.w = max(1u, W / 2);
+      l1.h = max(1u, H / 2);
+      l1.rgb.resize(static_cast<size_t>(l1.w) * l1.h * 3);
+      vector<float> r0(static_cast<size_t>(W) * 3), r1(static_cast<size_t>(W) * 3);
+      for (unsigned int y = 0; y < H; y += 2)
+      {
+         DecodeEnvRow(*envTex, y, r0.data());
+         encodeLevel0Row(r0.data(), y);
+         if (y + 1 < H)
+         {
+            DecodeEnvRow(*envTex, y + 1, r1.data());
+            encodeLevel0Row(r1.data(), y + 1);
+         }
+         if (y / 2 >= l1.h) // Last row of an odd height, dropped by the rounded down size
+            continue;
+         const float* const rb = y + 1 < H ? r1.data() : r0.data();
+         for (unsigned int x = 0; x < l1.w; ++x)
+         {
+            const unsigned int x0 = min(2 * x, W - 1) * 3, x1 = min(2 * x + 1, W - 1) * 3;
+            for (unsigned int c = 0; c < 3; ++c)
+               l1.rgb[(static_cast<size_t>(y / 2) * l1.w + x) * 3 + c] = 0.25f * (r0[x0 + c] + r0[x1 + c] + rb[x0 + c] + rb[x1 + c]);
+         }
+      }
+   }
+   if (level0)
+      result.glossyMips.push_back(std::move(level0));
+   else
+      result.glossyMips.push_back(envTex);
+   for (unsigned int k = 2; k < numLevels; ++k)
+      levels[k] = DownsampleEnvLevel(levels[k - 1]);
+
+   progschj::ThreadPool pool(g_app->GetLogicalNumberOfProcessors());
+   for (unsigned int k = 1; k < numLevels; ++k)
+   {
+      std::shared_ptr<const BaseTexture> mip;
+      if (levels[k].h <= maxPrefilteredHeight)
+      {
+         EnvLevel prefiltered;
+         prefiltered.w = levels[k].w;
+         prefiltered.h = levels[k].h;
+         prefiltered.rgb.resize(levels[k].rgb.size());
+         PrefilterEnvLevel(levels[k - 1], prefiltered, levelPower(k), pool);
+         mip = EncodeEnvLevel(prefiltered, format);
+      }
+      else
+         mip = EncodeEnvLevel(levels[k], format);
+      if (mip == nullptr)
+         return {};
+      result.glossyMips.push_back(std::move(mip));
    }
 
-   /* ///!!! QA-test above multithreading implementation.
-   //!! this is exactly the same code as above, so can be deleted at some point, as it only checks the multithreaded results with a singlethreaded implementation!
-   for (unsigned int y = 0; y < rad_env_yres; ++y)
-      for (unsigned int x = 0; x < rad_env_xres; ++x)
-      {
-         // trafo from envmap to normal direction
-         const float phi = (float)x / (float)rad_env_xres * (float)(2.0*M_PI) + (float)M_PI;
-         const float theta = (float)y / (float)rad_env_yres * (float)M_PI;
-         const Vertex3Ds n(sinf(theta) * cosf(phi), sinf(theta) * sinf(phi), cosf(theta));
-
-         // draw x samples over hemisphere and collect cosine weighted environment map samples
-         float sum[3];
-         sum[0] = sum[1] = sum[2] = 0.0f;
-
-         const unsigned int num_samples = 4096;
-         for (unsigned int s = 0; s < num_samples; ++s)
-         {
-            //!! discard directions pointing below the playfield?? or give them another "average playfield" color??
-#define USE_ENVMAP_PRECALC_COSINE
-#ifndef USE_ENVMAP_PRECALC_COSINE
-            //!! as we do not use importance sampling on the environment, just not being smart -could- be better for high frequency environments
-            Vertex3Ds l = sphere_sample((float)s*(float)(1.0 / num_samples), radical_inverse(s)); // QMC hammersley point set
-            float NdotL = l.Dot(n);
-            if (NdotL < 0.0f) // flip if on backside of hemisphere
-            {
-               NdotL = -NdotL;
-               l = -l;
-            }
-#else
-            //Vertex3Ds cos_hemisphere_sample(const Vertex3Ds &normal, Vertex2D uv) { float theta = (float)(2.*M_PI) * uv.x; uv.y = 2.f * uv.y - 1.f; Vertex3Ds spherePoint(sqrt(1.f - uv.y * uv.y) * Vertex2D(cosf(theta), sinf(theta)), uv.y); return normalize(normal + spherePoint); }
-            const Vertex3Ds l = rotate_to_vector_upper(cos_hemisphere_sample((float)s*(float)(1.0 / num_samples), radical_inverse(s)), n); // QMC hammersley point set
-#endif
-            // trafo from light direction to envmap
-            // approximations seem to be good enough!
-            const float u = atan2_approx_div2PI(l.y, l.x) + 0.5f; //atan2f(l.y, l.x) * (float)(0.5 / M_PI) + 0.5f;
-            const float v = acos_approx_divPI(l.z); //acosf(l.z) * (float)(1.0 / M_PI);
-
-            float r, g, b;
-            if (isHDR)
-            {
-               unsigned int offs = ((int)(u*(float)env_xres) + (int)(v*(float)env_yres)*env_xres) * 3;
-               if (offs >= env_yres * env_xres * 3)
-                  offs = 0;
-               r = ((float*)envmap)[offs];
-               g = ((float*)envmap)[offs + 1];
-               b = ((float*)envmap)[offs + 2];
-            }
-            else
-            {
-               unsigned int offs = (int)(u*(float)env_xres) + (int)(v*(float)env_yres)*env_xres;
-               if (offs >= env_yres * env_xres)
-                  offs = 0;
-               const uint32_t rgb = ((uint32_t*)envmap)[offs];
-               r = invGammaApprox((float)(rgb & 255) * (float)(1.0 / 255.0));
-               g = invGammaApprox((float)(rgb & 65280) * (float)(1.0 / 65280.0));
-               b = invGammaApprox((float)(rgb & 16711680) * (float)(1.0 / 16711680.0));
-            }
-#ifndef USE_ENVMAP_PRECALC_COSINE
-            sum[0] += r * NdotL;
-            sum[1] += g * NdotL;
-            sum[2] += b * NdotL;
-#else
-            sum[0] += r;
-            sum[1] += g;
-            sum[2] += b;
-#endif
-         }
-
-         // average all samples
-#ifndef USE_ENVMAP_PRECALC_COSINE
-         sum[0] *= (float)(2.0 / num_samples); // pre-divides by PI for final radiance/color lookup in shader
-         sum[1] *= (float)(2.0 / num_samples);
-         sum[2] *= (float)(2.0 / num_samples);
-#else
-         sum[0] *= (float)(1.0 / num_samples); // pre-divides by PI for final radiance/color lookup in shader
-         sum[1] *= (float)(1.0 / num_samples);
-         sum[2] *= (float)(1.0 / num_samples);
-#endif
-         if (isHDR)
-         {
-            const unsigned int offs = (y*rad_env_xres + x) * 3;
-            if (((float*)rad_envmap)[offs] != sum[0] ||
-                ((float*)rad_envmap)[offs + 1] != sum[1] ||
-                ((float*)rad_envmap)[offs + 2] != sum[2])
-            {
-               char tmp[911];
-               sprintf(tmp, "%d %d %f=%f %f=%f %f=%f ", x, y, ((float*)rad_envmap)[offs], sum[0], ((float*)rad_envmap)[offs + 1], sum[1], ((float*)rad_envmap)[offs + 2], sum[2]);
-               ::OutputDebugString(tmp);
-            }
-         }
-         else
-         {
-            sum[0] = gammaApprox(sum[0]);
-            sum[1] = gammaApprox(sum[1]);
-            sum[2] = gammaApprox(sum[2]);
-            if (
-                ((uint32_t*)rad_envmap)[y*rad_env_xres + x] != ((int)(sum[0] * 255.0f)) | (((int)(sum[1] * 255.0f)) << 8) | (((int)(sum[2] * 255.0f)) << 16))
-                ShowError("Not OK");
-         }
-      }
-
-   ///!!! */
-
-#ifdef PREFILTER_ENVMAP_DIFFUSE
-   if (free_envmap)
-      free((void*)envmap);
-#endif
-
-#ifdef __OPENGLES__
-   if (radTex->m_format == BaseTexture::SRGB || radTex->m_format == BaseTexture::RGB_FP16)
-      radTex = radTex->NewWithAlpha();
-#endif
-
-   return radTex;
+   // Diffuse irradiance: the cosine weighted average of the envmap over the hemisphere (used as is by the shaders), sRGB for LDR envmaps
+   EnvLevel irradiance;
+   irradiance.w = irradianceWidth;
+   irradiance.h = irradianceHeight;
+   irradiance.rgb.resize(static_cast<size_t>(irradianceWidth) * irradianceHeight * 3);
+   PrefilterEnvLevel(levels[irradianceSource], irradiance, 1.f, pool);
+   result.irradiance = EncodeEnvLevel(irradiance, format == BaseTexture::RGBA ? BaseTexture::SRGBA : format);
+   if (result.irradiance == nullptr)
+      return {};
+   return result;
 }
 
 // Setup the tables camera / rotation / scale.
@@ -939,12 +927,14 @@ void Renderer::SetupShaders()
    m_renderDevice->m_basicShader->SetFloat4v(ShaderUniform::basicLightPos, (vec4*)lightPos, MAX_LIGHT_SOURCES);
    m_renderDevice->m_basicShader->SetFloat4v(ShaderUniform::basicLightEmission, (vec4*)lightEmission, MAX_LIGHT_SOURCES);
 #elif defined(ENABLE_DX9)
-   struct CLight
+   struct CLight // See CLight in Material.fxh
    {
       float vPos[3];
+      float fRadius; // 0: the table lights are points
       float vEmission[3];
+      float fPad;
    };
-   CLight l[MAX_LIGHT_SOURCES];
+   CLight l[MAX_LIGHT_SOURCES] = {};
 
    for (unsigned int i = 0; i < MAX_LIGHT_SOURCES; ++i)
    {
@@ -984,8 +974,8 @@ void Renderer::UpdateStereoShaderState()
    }
 }
 
-// Loads a segment SDF atlas together with its pre-integrated coverage atlas '<name>-cov.png' (generated offline
-// alongside the SDF atlases by src/assets/alphaseg/extract-segs.py and expected to be in sync with them: the left
+// Loads a segment SDF atlas together with its pre-integrated coverage atlas '<name>-cov.webp' (generated offline
+// alongside the SDF atlases by tools/alphaseg/extract-segs.py and expected to be in sync with them: the left
 // half holds the sharp segment coverage, the right half the squared SDF for glass light dispersion). Box filtered
 // mipmaps of the coverage atlas directly provide the emitted light integrated over each texel footprint, making
 // the segment rendering independent of the display resolution (see fs_display.sc)
@@ -997,7 +987,7 @@ void Renderer::GetSegSDF(SegDisplayAtlas& atlas, const char* const name) const
    atlas.sdf.reset(Texture::CreateFromFile(path, false));
    if (atlas.sdf == nullptr)
       return;
-   atlas.cov.reset(Texture::CreateFromFile(path.parent_path() / (path.stem().string() + "-cov.png"), false));
+   atlas.cov.reset(Texture::CreateFromFile(path.parent_path() / (path.stem().string() + "-cov.webp"), false));
    if (atlas.cov != nullptr)
    {
       const std::shared_ptr<const BaseTexture> covTex = atlas.cov->GetRawBitmap(false, 0);
@@ -1094,43 +1084,43 @@ void Renderer::SetupSegmentRenderer(int profile, const bool isBackdrop, const ve
    case CTLPI_SEG_LAYOUT_7:
       segIndex = 0;
       GetSegSDF(m_segDisplay[family][0],
-         (family == SegmentFamily::Gottlieb)   ? "7seg-gts.png"
-            : (family == SegmentFamily::Bally) ? "7seg-bally.png"
-            : (family == SegmentFamily::Atari) ? "7seg-atari.png"
-                                               : "7seg-williams.png");
+         (family == SegmentFamily::Gottlieb)   ? "7seg-gts.webp"
+            : (family == SegmentFamily::Bally) ? "7seg-bally.webp"
+            : (family == SegmentFamily::Atari) ? "7seg-atari.webp"
+                                               : "7seg-williams.webp");
       break;
    case CTLPI_SEG_LAYOUT_7C:
       segIndex = 1;
-      GetSegSDF(m_segDisplay[family][1], (family == SegmentFamily::Bally) ? "7seg-c-bally.png" : (family == SegmentFamily::Atari) ? "7seg-c-atari.png" : "7seg-c-williams.png");
+      GetSegSDF(m_segDisplay[family][1], (family == SegmentFamily::Bally) ? "7seg-c-bally.webp" : (family == SegmentFamily::Atari) ? "7seg-c-atari.webp" : "7seg-c-williams.webp");
       break;
    // TODO I did not found any reference for a dot only 7 segments display, so we use the comma one which is likely wrong
    case CTLPI_SEG_LAYOUT_7D:
       segIndex = 2;
-      GetSegSDF(m_segDisplay[family][2], "7seg-c-williams.png");
+      GetSegSDF(m_segDisplay[family][2], "7seg-c-williams.webp");
       break;
    case CTLPI_SEG_LAYOUT_9:
       segIndex = 3;
-      GetSegSDF(m_segDisplay[family][3], "9seg-gts.png");
+      GetSegSDF(m_segDisplay[family][3], "9seg-gts.webp");
       break;
    case CTLPI_SEG_LAYOUT_9C:
       segIndex = 4;
-      GetSegSDF(m_segDisplay[family][4], "9seg-c-gts.png");
+      GetSegSDF(m_segDisplay[family][4], "9seg-c-gts.webp");
       break;
    case CTLPI_SEG_LAYOUT_14:
       segIndex = 5;
-      GetSegSDF(m_segDisplay[family][5], "14seg-williams.png");
+      GetSegSDF(m_segDisplay[family][5], "14seg-williams.webp");
       break;
    case CTLPI_SEG_LAYOUT_14D:
       segIndex = 6;
-      GetSegSDF(m_segDisplay[family][6], "14seg-d-williams.png");
+      GetSegSDF(m_segDisplay[family][6], "14seg-d-williams.webp");
       break;
    case CTLPI_SEG_LAYOUT_14DC:
       segIndex = 7;
-      GetSegSDF(m_segDisplay[family][7], (family == SegmentFamily::Gottlieb) ? "14seg-dc-gts.png" : "14seg-dc-williams.png");
+      GetSegSDF(m_segDisplay[family][7], (family == SegmentFamily::Gottlieb) ? "14seg-dc-gts.webp" : "14seg-dc-williams.webp");
       break;
    case CTLPI_SEG_LAYOUT_16:
       segIndex = 8;
-      GetSegSDF(m_segDisplay[family][8], "16seg.png");
+      GetSegSDF(m_segDisplay[family][8], "16seg.webp");
       break;
    }
    const SegDisplayAtlas& segAtlas = m_segDisplay[family][segIndex];
@@ -1236,12 +1226,31 @@ void Renderer::SetupCRTRender(int profile, const bool isBackdrop, const vec3& co
    m_renderDevice->m_DMDShader->SetTechnique(useNuanceCrt ? ShaderTechnique::display_CRTnuance_world : ShaderTechnique::display_CRT_world);
 }
 
+vector<IEditable*> Renderer::GetPartsInRenderOrder() const
+{
+   // Desktop backdrop overlays (display flashers, textboxes) float over the scene like a separate window: they are drawn without
+   // depth test, so they are submitted last, as their sorting after the transparents (kOverlayDepthShift) only holds within a pass
+   vector<IEditable*> ordered;
+   vector<IEditable*> overlays;
+   for (IEditable* const part : g_pplayer->m_ptable->GetParts())
+   {
+      if (part->m_desktopBackdrop
+         && (part->GetItemType() == eItemTextbox
+            || (part->GetItemType() == eItemFlasher && static_cast<const Flasher*>(part)->m_d.m_renderMode != FlasherData::FLASHER)))
+         overlays.push_back(part);
+      else
+         ordered.push_back(part);
+   }
+   ordered.insert(ordered.end(), overlays.begin(), overlays.end());
+   return ordered;
+}
+
 void Renderer::DrawStatics()
 {
    const unsigned int mask = m_render_mask;
-   const bool isNoBackdrop = m_activeView->m_noBackdrop || ((m_render_mask & Renderer::REFLECTION_PASS) != 0);
+   const bool isNoBackdrop = m_activeView->HasNoBackdrop() || ((m_render_mask & Renderer::REFLECTION_PASS) != 0);
    m_render_mask |= Renderer::STATIC_ONLY;
-   for (auto renderable : g_pplayer->m_ptable->GetParts())
+   for (auto renderable : GetPartsInRenderOrder())
       RenderItem(renderable, isNoBackdrop);
    m_render_mask = mask;
 }
@@ -1249,14 +1258,14 @@ void Renderer::DrawStatics()
 void Renderer::DrawDynamics(bool onlyBalls)
 {
    const unsigned int mask = m_render_mask;
-   const bool isNoBackdrop = m_activeView->m_noBackdrop || ((m_render_mask & Renderer::REFLECTION_PASS) != 0);
+   const bool isNoBackdrop = m_activeView->HasNoBackdrop() || ((m_render_mask & Renderer::REFLECTION_PASS) != 0);
    m_render_mask |= Renderer::DYNAMIC_ONLY;
-   const bool isBackdropEdit = m_activeView->m_editorBackdropEdit;
+   const bool isBackdropEdit = m_activeView->IsEditorBackdropEdit();
    if (!onlyBalls)
    {
       if (!isBackdropEdit)
          m_activeView->DrawBulbLightBuffer();
-      for (auto renderable : g_pplayer->m_ptable->GetParts())
+      for (auto renderable : GetPartsInRenderOrder())
       {
          if (isBackdropEdit && !renderable->m_desktopBackdrop)
             continue;
@@ -1290,12 +1299,14 @@ void Renderer::DrawSprite(
    if (tex)
       m_renderDevice->m_DMDShader->SetTexture(ShaderUniform::tex_sprite, tex, SamplerFilter::SF_TRILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
    m_renderDevice->m_DMDShader->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
-   m_renderDevice->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
+   // The backdrop image keeps the cleared far depth (see RenderView::DrawBackground). Textboxes use the caller's depth state, writing depth 0 like all desktop backdrop parts (see vs_dmd.sc)
+   if (backdrop)
+      m_renderDevice->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
    // Screen space quad, not mirrored: the mirrored default cull mode must not apply
    m_renderDevice->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
    m_renderDevice->DrawTexturedQuad(m_renderDevice->m_DMDShader, vertices);
    m_renderDevice->GetCurrentPass()->m_commands.back()->SetTransparent(true);
-   m_renderDevice->GetCurrentPass()->m_commands.back()->SetDepth(-10000.f);
+   m_renderDevice->GetCurrentPass()->m_commands.back()->SetDepth(-kOverlayDepthShift);
 }
 
 void Renderer::DrawWireframe(IEditable* const renderable, const vec4& fillColor, const vec4& edgeColor, bool withDepthMask)
@@ -1410,14 +1421,14 @@ void Renderer::RenderMesh(const unsigned int renderMask, RenderMeshDesc& draw, c
 void Renderer::RenderItem(IEditable* const editable, bool isNoBackdrop)
 {
    // Wireframe modes only apply to the main scene render, not to sub passes (UI wireframe fill/edges, light buffer, reflection probes)
-   const bool isWireframe = m_activeView->m_shadeMode != ShadeMode::Default && (m_render_mask & (UI_FILL | UI_EDGES | LIGHT_BUFFER | REFLECTION_PASS)) == 0;
+   const bool isWireframe = m_activeView->GetShadeMode() != ShadeMode::Default && (m_render_mask & (UI_FILL | UI_EDGES | LIGHT_BUFFER | REFLECTION_PASS)) == 0;
    if (editable->GetIRenderable() == nullptr // Not renderable
       || (editable->m_desktopBackdrop && isNoBackdrop) // Don't render backdrop items in reflections or VR & cabinet modes
-      || (!m_activeView->m_editorView // Apply player mode visibility mask (superseded by the editor's UI visibility in editor views)
-         && editable->GetPartGroup() != nullptr && (editable->GetPartGroup()->GetPlayerModeVisibilityMask() & m_activeView->m_visibilityMask) == 0))
+      || (!m_activeView->IsEditorView() // Apply player mode visibility mask (superseded by the editor's UI visibility in editor views)
+         && editable->GetPartGroup() != nullptr && (editable->GetPartGroup()->GetPlayerModeVisibilityMask() & m_activeView->GetVisibilityMask()) == 0))
       return;
 
-   const PartGroupData::SpaceReference spaceReference = editable->GetPartGroup() ? editable->GetPartGroup()->GetReferenceSpace() : PartGroupData::SpaceReference::SR_PLAYFIELD;
+   const PartGroupData::SpaceReference spaceReference = editable->GetPartGroup() ? editable->GetPartGroup()->GetReferenceSpace() : PartGroupData::SpaceReference::Playfield;
    SetSpaceReference(spaceReference, false);
 
    // Parts flagged as "Show in Editor" are rendered shaded, even in wireframe shade modes
@@ -1428,20 +1439,16 @@ void Renderer::RenderItem(IEditable* const editable, bool isNoBackdrop)
    else
    {
       const vec4 fillColor
-         = m_activeView->m_shadeMode == ShadeMode::NoDepthWireframe ? vec4(0.f, 0.f, 0.f, (float)(32. / 255.)) : vec4((float)(32. / 255.), (float)(32. / 255.), (float)(32. / 255.), 1.f);
+         = m_activeView->GetShadeMode() == ShadeMode::NoDepthWireframe ? vec4(0.f, 0.f, 0.f, (float)(32. / 255.)) : vec4((float)(32. / 255.), (float)(32. / 255.), (float)(32. / 255.), 1.f);
       constexpr vec4 edgeColor { 0.f, 0.f, 0.f, 1.f };
-      DrawWireframe(editable, fillColor, edgeColor, m_activeView->m_shadeMode != ShadeMode::NoDepthWireframe);
+      DrawWireframe(editable, fillColor, edgeColor, m_activeView->GetShadeMode() != ShadeMode::NoDepthWireframe);
    }
 }
 
 void Renderer::DisableStaticPrePass(const bool disable)
 {
    for (RenderView* view : m_renderViews)
-   {
-      const bool wasUsingStaticPrepass = view->IsUsingStaticPrepass();
-      view->m_disableStaticPrepass += disable ? 1 : -1;
-      view->m_isStaticPrepassDirty |= wasUsingStaticPrepass != view->IsUsingStaticPrepass();
-   }
+      view->SetStaticPrepassDisabled(disable);
 }
 
 void Renderer::MarkStaticsDirty()
@@ -1449,7 +1456,7 @@ void Renderer::MarkStaticsDirty()
    // The accumulated static part prerender (and the static render probes, which are dirtied with it) is
    // stale: the views re-accumulate it on their next render. Views not using the prepass ignore the flag.
    for (RenderView* view : m_renderViews)
-      view->m_isStaticPrepassDirty = true;
+      view->MarkPrepassDirty();
 }
 
 
@@ -1471,7 +1478,8 @@ bool Renderer::IsBloomEnabled() const { return !m_bloomOff && (m_table->m_bloom_
 
 void Renderer::RenderUIScene()
 {
-   RenderTarget* const backBuffer = m_renderDevice->GetOutputBackBuffer();
+   RenderView* const uiView = m_captureUIView != nullptr ? m_captureUIView.get() : m_activeView;
+   RenderTarget* const backBuffer = uiView != nullptr ? uiView->GetOutput() : m_renderDevice->GetOutputBackBuffer();
    if (backBuffer == nullptr)
       return;
 
@@ -1480,26 +1488,34 @@ void Renderer::RenderUIScene()
    // per view with the correct orientation (same render path as Render3DScene)
    const bool uiBeforeStero = m_stereo3Denabled && (m_renderDevice->m_stereoShader != nullptr) && (GetBackBufferTexture() != nullptr)
       && (m_stereo3D == STEREO_SBS || m_stereo3D == STEREO_TB || m_stereo3D == STEREO_INT || m_stereo3D == STEREO_FLIPPED_INT);
-   // For OpenXR, the LiveUI is rendered to a dedicated mono render target submitted as a view locked quad composition layer (see Render3DScene)
-   RenderTarget* xrUILayer = nullptr;
-#ifdef ENABLE_XR
-   if (m_stereo3Denabled && m_stereo3D == STEREO_VR)
-      xrUILayer = g_pplayer->m_vrDevice->GetUIRenderTarget();
-#endif
-   RenderTarget* const uiRT = xrUILayer != nullptr ? xrUILayer : uiBeforeStero ? GetBackBufferTexture() : backBuffer;
-   if (xrUILayer != nullptr)
-   {
-      // The projection layer below the UI quad has no scene content while loading, so clear it to black
-      m_renderDevice->SetRenderTarget("Loading"s, backBuffer, false, true);
-      m_renderDevice->Clear(clearType::TARGET, 0xFF000000);
-   }
+   RenderTarget* const uiRT = uiBeforeStero ? GetBackBufferTexture() : backBuffer;
    m_renderDevice->SetRenderTarget("Loading"s, uiRT, false, true);
-   m_renderDevice->Clear(clearType::TARGET, xrUILayer != nullptr ? 0x00000000 : 0xFF000000); // The XR UI quad layer is alpha blended over the projection layer
-   g_pplayer->m_liveUI->RenderUI();
-   if (uiRT != backBuffer && xrUILayer == nullptr)
+   m_renderDevice->Clear(clearType::TARGET, 0xFF000000);
+#ifdef ENABLE_XR
+   // For OpenXR, the UI draw list is rasterized to an offscreen surface, then drawn inside the
+   // stereo projection as a world-space quad (same path as RenderView::Render)
+   if (m_stereo3Denabled && m_stereo3D == STEREO_VR)
+   {
+      VRDevice* const vrDevice = g_pplayer->m_vrDevice;
+      Vertex3Ds quad[4] = {}; // Degenerate (invisible) quad while the UI is not shown
+      const bool quadVisible = vrDevice->GetUIQuadScene(quad);
+      ModelViewProj quadMvp(m_renderDevice->m_nEyes);
+      const SceneLayout::SpaceTransform& space = g_pplayer->m_ptable->GetSceneLayout().GetSpaceTransform(VPX::SpaceReference::Playfield);
+      for (int eye = 0; eye < m_renderDevice->m_nEyes; eye++)
+      {
+         float projScale;
+         quadMvp.SetView(eye, SceneLayout::ComposeView(space, vrDevice->GetEyeView(eye), projScale));
+         quadMvp.SetProj(eye, Matrix3D::MatrixScale(projScale) * vrDevice->GetEyeProj(eye));
+      }
+      g_pplayer->m_liveUI->RenderUIVR(quad, quadMvp, quadVisible);
+   }
+   else
+#endif
+      g_pplayer->m_liveUI->RenderUI();
+   if (uiRT != backBuffer)
    {
       UpdateStereoShaderState();
-      m_activeView->ApplyStereo(uiRT, backBuffer);
+      uiView->ApplyStereo(uiRT, backBuffer);
    }
 }
 
@@ -1519,9 +1535,30 @@ void Renderer::RemoveView(RenderView* view)
       m_activeView = m_primaryView.get();
 }
 
+void Renderer::SetBallImageOverride(const bool overwrite, const string& ballImagePath, const string& decalImagePath)
+{
+   for (const std::shared_ptr<BaseTexture>& tex : { m_ballImage, m_decalImage })
+      if (tex)
+         m_retiredBallImages.push_back(tex);
+   m_overwriteBallImages = overwrite;
+   m_ballImagePath = ballImagePath;
+   m_decalImagePath = decalImagePath;
+   const unsigned int maxTexDim = m_table->GetSettings().GetPlayer_MaxTexDimension();
+   m_ballImage = overwrite ? BaseTexture::CreateFromFile(ballImagePath, maxTexDim) : nullptr;
+   m_decalImage = overwrite ? BaseTexture::CreateFromFile(decalImagePath, maxTexDim) : nullptr;
+   if (g_pplayer)
+      for (Ball* const ball : g_pplayer->m_vball)
+         ball->ResolveImages();
+}
+
 void Renderer::Render3DScene()
 {
    m_activeView = m_primaryView.get();
+
+   // Release the overwrite ball images replaced since the previous 3D scene (see SetBallImageOverride)
+   for (const std::shared_ptr<BaseTexture>& tex : m_retiredBallImages)
+      m_renderDevice->m_texMan.UnloadTexture(tex.get());
+   m_retiredBallImages.clear();
 
    // Reinitialize parts that have been modified
    SetupShaders();
@@ -1554,9 +1591,9 @@ void Renderer::Render3DScene()
       if (m_vrMirrorView == nullptr)
       {
          m_vrMirrorView = std::make_unique<RenderView>(this, RenderView::Kind::VRMirror);
-         m_vrMirrorView->m_outputWnd = m_renderDevice->m_outputWnd[1];
-         m_vrMirrorView->m_applyPostFX = false;
-         m_vrMirrorView->m_outputLayer = 0; // The desktop display scene render only writes to the first layer of its (stereo typed) render targets
+         m_vrMirrorView->SetOutputWindow(m_renderDevice->m_outputWnd[1]);
+         m_vrMirrorView->SetApplyPostFX(false);
+         m_vrMirrorView->SetOutputLayer(0); // The desktop display scene render only writes to the first layer of its (stereo typed) render targets
          m_renderViews.push_back(m_vrMirrorView.get());
       }
    }
@@ -1573,10 +1610,7 @@ void Renderer::Render3DScene()
       m_activeView = view;
       // The primary view follows the global editor state; the other views own theirs (per view editor flags)
       if (view == m_primaryView.get())
-      {
-         view->m_editorView = g_pplayer->m_liveUI->IsEditorViewMode();
-         view->m_editorBackdropEdit = g_pplayer->m_liveUI->IsEditorBackdropViewMode();
-      }
+         view->SetEditorState(g_pplayer->m_liveUI->IsEditorViewMode(), g_pplayer->m_liveUI->IsEditorBackdropViewMode());
       view->Render();
    }
    m_activeView = m_primaryView.get();
@@ -1584,11 +1618,14 @@ void Renderer::Render3DScene()
    // While the primary view is sceneless (the editor areas own the frame, the viewport panes drawing the
    // scene to their areas of the shared output), its LiveUI pass is recorded now, at the end of the frame
    // record: the pass is then sorted after the views' outputs, compositing the UI above the 3D panes
-   if (!m_primaryView->m_renderScene && m_primaryView->m_renderLiveUI && m_primaryView->GetOutput() != nullptr)
+   if (!m_primaryView->IsRenderingScene() && m_primaryView->RendersLiveUI() && m_primaryView->GetOutput() != nullptr)
    {
       m_renderDevice->SetRenderTarget("LiveUI"s, m_primaryView->GetOutput(), true, true);
       g_pplayer->m_liveUI->RenderUI();
    }
+
+   if (g_pplayer->m_playMode == Player::PlayMode::CaptureAttract && m_capturePlayfieldRT != nullptr)
+      RenderUIScene();
 
    if (g_pplayer->GetProfilingMode() == PF_ENABLED)
       m_gpu_profiler.Timestamp(GTS_PostProcess);
@@ -1788,21 +1825,17 @@ void Renderer::SetAncillaryWindowRotation(VPXWindowId window, const int clockwis
    m_ancillaryWndRotation[window] = 90 * clamp(clockwiseDegrees / 90, 0, 3);
 }
 
-int Renderer::GetAncillaryContentRotation(VPXWindowId window, const VPX::RenderOutput& output) const
+int Renderer::GetAncillaryContentRotation(VPXWindowId window, const VPX::RenderOutput& output)
 {
    const int playfieldRotation = output.GetMode() == VPX::RenderOutput::OM_EMBEDDED ? GetEmbeddedOutputRotation() : 0;
    return (GetAncillaryWindowRotation(window) + playfieldRotation) % 360;
 }
 
-int Renderer::GetEmbeddedOutputRotation() const
+int Renderer::GetEmbeddedOutputRotation()
 {
-   // Embedded outputs are composited into the playfield window, in VR into the desktop display (also rendered with the table's view setup)
-   const VPX::Window* const wnd = g_pplayer->IsVR() ? (m_renderDevice->m_outputWnd.size() >= 2 ? m_renderDevice->m_outputWnd[1] : nullptr) : m_renderDevice->m_outputWnd[0];
-   if (wnd == nullptr)
-      return 0;
-   // As the scene (see ViewSetup::ComputeMVP); camera mode allows any angle: use the nearest quarter turn
-   const float rotation = m_table->GetViewSetup().GetRotation(wnd->GetWidth(), wnd->GetHeight());
-   return 90 * (static_cast<int>((rotation + 45.f) / 90.f) % 4);
+   // Embedded outputs are composited into the playfield view, in VR into the desktop display mirror view.
+   RenderView* const view = g_pplayer->IsVR() ? m_vrMirrorView.get() : m_primaryView.get();
+   return view == nullptr ? 0 : view->GetOutputOrientation() * 90;
 }
 
 RenderTarget* Renderer::SetupAncillaryRenderTarget(
@@ -1838,7 +1871,7 @@ RenderTarget* Renderer::SetupAncillaryRenderTarget(
 
       // Embedded window coordinates are logical units of the container window, while the embed
       // render target is sized in its output pixels (including full scene antialiasing upscaling)
-      const float displayScaleX = static_cast<float>(outputRT->GetWidth()) / static_cast<float>(containerWnd->GetWidth());
+      const float displayScaleX = static_cast<float>(outputRT->GetWidth())  / static_cast<float>(containerWnd->GetWidth());
       const float displayScaleY = static_cast<float>(outputRT->GetHeight()) / static_cast<float>(containerWnd->GetHeight());
 
       const int wndW = output.GetEmbeddedWindow()->GetWidth();
@@ -1864,6 +1897,14 @@ RenderTarget* Renderer::SetupAncillaryRenderTarget(
       outputY = 0;
    }
 #endif
+   else if (output.GetMode() == VPX::RenderOutput::OM_CAPTURE)
+   {
+      outputW = max(1, output.GetWidth());
+      outputH = max(1, output.GetHeight());
+      outputX = 0;
+      outputY = 0;
+      outputRT = EnableCaptureAncillaryOutput(window, outputW, outputH);
+   }
    else
    {
       return nullptr;
@@ -1909,6 +1950,8 @@ RenderTarget* Renderer::SetupAncillaryRenderTarget(
    // so dedicated windows compose directly in sRGB. Embedded windows on the other hand are composited
    // into the linear render buffer and converted by the shared postprocess chain, which is what keeps
    // them correct on an HDR10/BT.2100 backbuffer, where sRGB values would be read as PQ and blow out.
+   // Dedicated windows with a HDR backbuffer (experimental Player.HDRAncillaryWindows) also compose in sRGB, into an intermediate render
+   // target converted to their HDR colorspace afterwards (see RenderAncillaryWindow)
    // TODO we should allow plugins to decide if they want linear colorspace + tonemapping or simple sRGB composition
    isOutputLinear = output.GetMode() == VPX::RenderOutput::OM_EMBEDDED;
 
@@ -1922,6 +1965,15 @@ RenderTarget* Renderer::SetupAncillaryRenderTarget(
                new RenderTarget(rd, SurfaceType::RT_DEFAULT, hdrRTName, outputW, outputH, colorFormat::RGBA16F, false, 1, "Fatal Error: unable to create ancillary window back buffer"));
          rd->SetRenderTarget(renderPassName, m_ancillaryWndHdrRT[window].get(), false, true);
       }
+      else if (output.GetWindow()->IsWCGBackBuffer())
+      {
+         static std::array<string, 3> sdrRTNames = { "BackglassSDRBuffer"s, "ScoreViewSDRBuffer"s, "TopperSDRBuffer"s };
+         std::unique_ptr<RenderTarget>& sdrRT = m_ancillaryWndSdrRT[window];
+         if (sdrRT == nullptr || sdrRT->GetWidth() != outputW || sdrRT->GetHeight() != outputH) // Follows the backbuffer size (recreated when the window is resized)
+            sdrRT = std::make_unique<RenderTarget>(rd, SurfaceType::RT_DEFAULT, sdrRTNames[window - VPXWindowId::VPXWINDOW_Backglass], outputW, outputH, colorFormat::RGBA8, false, 1,
+               "Fatal Error: unable to create ancillary window SDR buffer");
+         rd->SetRenderTarget(renderPassName, sdrRT.get(), false, true);
+      }
       else
       {
          rd->SetRenderTarget(renderPassName, outputRT, false, true);
@@ -1930,6 +1982,10 @@ RenderTarget* Renderer::SetupAncillaryRenderTarget(
    else if (output.GetMode() == VPX::RenderOutput::OM_EMBEDDED)
    {
       rd->SetRenderTarget(renderPassName, outputRT, true, true);
+   }
+   else if (output.GetMode() == VPX::RenderOutput::OM_CAPTURE)
+   {
+      rd->SetRenderTarget(renderPassName, outputRT, false, true);
    }
    return rd->GetCurrentRenderTarget();
 }
@@ -1947,7 +2003,7 @@ void Renderer::DrawEmbeddedQuad(RenderTarget* outputRT, int x, int y, int w, int
    const float sy = 1.f / static_cast<float>(outputRT->GetHeight());
    for (unsigned int i = 0; i < 4; ++i)
    {
-      vertices[i].x = sx * (vertices[i].x * static_cast<float>(w) + static_cast<float>(x)) * 2.0f - 1.0f;
+      vertices[i].x =        sx * (vertices[i].x * static_cast<float>(w) + static_cast<float>(x)) * 2.0f - 1.0f;
       vertices[i].y = 1.0f - sy * (vertices[i].y * static_cast<float>(h) + static_cast<float>(y)) * 2.0f;
    }
    RenderDevice* const rd = m_renderDevice;
@@ -1958,7 +2014,7 @@ void Renderer::DrawEmbeddedQuad(RenderTarget* outputRT, int x, int y, int w, int
    rd->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
    rd->DrawTexturedQuad(rd->m_DMDShader, vertices);
    rd->GetCurrentPass()->m_commands.back()->SetTransparent(true);
-   rd->GetCurrentPass()->m_commands.back()->SetDepth(-10000.f);
+   rd->GetCurrentPass()->m_commands.back()->SetDepth(-kOverlayDepthShift);
    rd->m_DMDShader->SetVector(ShaderUniform::vColor_Intensity, 1.f, 1.f, 1.f, 1.f);
 }
 
@@ -1971,7 +2027,7 @@ void Renderer::ClearEmbeddedAncillaryWindow(VPXWindowId window, const VPX::Rende
    // instead of showing an empty black area, except while a display is being adjusted
    // in the in game UI where all regions must be visible so the user can align them
    const bool adjustingDisplays = std::ranges::any_of(s_displaySettingsPages, [](const string& page) { return g_pplayer->m_liveUI->m_inGameUI.IsOpened(page); });
-   if (!m_ancillaryWndRendered[window] && !adjustingDisplays)
+   if (!m_ancillaryWndRendered[window].load(std::memory_order_relaxed) && !adjustingDisplays)
       return;
 
    bool isOutputLinear;
@@ -1982,8 +2038,12 @@ void Renderer::ClearEmbeddedAncillaryWindow(VPXWindowId window, const VPX::Rende
 
    RenderDevice* const rd = m_renderDevice;
    rd->ResetRenderState();
-   rd->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
-   rd->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_TRUE); // Also clear depth to avoid AO artefacts
+   // Also write depth 0 (see vs_dmd.sc): the postprocessing skips these pixels like desktop backdrop parts. Embedded windows show display
+   // referred content of a separate display, so like the color grade, the tonemapper, AO, SSR and AA do not apply to them.
+   // Depth writes require the depth test to be enabled (all APIs ignore them otherwise), hence Z_ALWAYS
+   rd->SetRenderState(RenderState::ZENABLE, RenderState::RS_TRUE);
+   rd->SetRenderState(RenderState::ZFUNC, RenderState::Z_ALWAYS);
+   rd->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_TRUE);
    DrawEmbeddedQuad(outputRT, m_outputX, m_outputY, m_outputW, m_outputH, 0.f, 0.f, 0.f);
 
    UpdateBasicShaderMatrix();
@@ -2136,6 +2196,22 @@ void PrecompSplineTonemap(const float displayMaxLum, float out[6])
    out[5] = Qb;
 }
 
+// Precompute the parameters of the ITU-R BT.2390 EETF based mapping (see fs_pp_tonemap.sc) for the reported display peak luminance (in nits).
+// The scene maximum is assumed to be 1000 nits like for PrecompSplineTonemap, or the display peak if higher (no shoulder then).
+// Deliberate deviation from BT.2390: the shoulder end slope is the average shoulder slope instead of 0, and is continued above the assumed
+// scene maximum instead of clipping, leaving the clipping to the display as the reported peak may be wrong (checked monotonic numerically)
+void PrecompBT2390Tonemap(const float displayMaxLum, float out[5])
+{
+   const float srcMaxPQ = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, max(1000.f, displayMaxLum));
+   const float maxL = min(pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, displayMaxLum) / srcMaxPQ, 1.f);
+   const float knee = maxL >= 1.f ? 1.f : clamp(1.5f * maxL - 0.5f, 0.f, 1.f); // BT.2390 knee start: KS = 1.5 * maxLum - 0.5
+   out[0] = knee;
+   out[1] = maxL;
+   out[2] = srcMaxPQ;
+   out[3] = knee < 1.f ? (maxL - knee) / (1.f - knee) : 1.f; // Shoulder end slope (BT.2390: 0)
+   out[4] = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, knee * srcMaxPQ) / displayMaxLum; // Knee start, linear, relative to the display peak (shader early out)
+}
+
 // Precompute the allenwp tonemapping curve parameters for AgX on the CPU,
 // matching the shader code (see allenwpCurve in FBShader.fxh / fs_pp_tonemap.sc).
 // Derived from Godot's implementation (https://github.com/godotengine/godot/pull/106940)
@@ -2207,7 +2283,7 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
       RenderTarget* const backBuffer = wnd != nullptr ? wnd->GetBackBuffer() : nullptr;
       const double refreshRate = wnd != nullptr ? wnd->GetRefreshRate() : 0.;
       const int64_t frameInterval = refreshRate > 0. ? static_cast<int64_t>(1000000. / refreshRate) : 0; // Unknown display rate: no throttling
-      const int64_t now = static_cast<int64_t>(usec());
+      const int64_t now = static_cast<int64_t>(SDL_GetTicksNS() / 1000);
       int64_t& nextRenderTime = m_ancillaryWndNextRenderTime[window];
       if (!isAdjusted && !wasAdjusted && backBuffer != nullptr && backBuffer == m_ancillaryWndLastRT[window] && now + frameInterval / 2 < nextRenderTime)
          return;
@@ -2240,10 +2316,13 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
    }
 
    rd->ResetRenderState();
-   if (output.GetMode() == VPX::RenderOutput::OM_WINDOW)
-      rd->Clear(clearType::TARGET | clearType::ZBUFFER, 0x00000000);
+   if (output.GetMode() == VPX::RenderOutput::OM_WINDOW || output.GetMode() == VPX::RenderOutput::OM_CAPTURE)
+      rd->Clear(outputRT->HasDepth() ? clearType::TARGET | clearType::ZBUFFER : clearType::TARGET, 0x00000000);
 
    bool rendered = false;
+   // Whether the currently presented frame holds rendered content: when it does and nothing renders anymore,
+   // one cleared frame must still be presented, or the last content would stay as a stale image (see below)
+   const bool wasRendered = m_ancillaryWndRendered[window].load(std::memory_order_relaxed);
    // A quarter turn swaps what the renderers should lay out for, the projection then rotates it onto the output
    const int rotation = GetAncillaryContentRotation(window, output);
    const bool swapAxes = (rotation % 180) != 0;
@@ -2255,7 +2334,7 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
       if (rendered)
          break;
    }
-   m_ancillaryWndRendered[window] = rendered;
+   m_ancillaryWndRendered[window].store(rendered, std::memory_order_relaxed);
 
    // Area used by the content, turned like it onto the output (to fit the output to it)
    if (vec4 bounds = m_ancillaryRenderSetup.contentBounds; rendered && bounds.z > bounds.x && bounds.w > bounds.y)
@@ -2285,27 +2364,35 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
 
    if (output.GetMode() == VPX::RenderOutput::OM_WINDOW)
    {
-      // Drop the pass when nothing is rendered (avoids a useless clear), but clear once after adjusting to remove the highlight frame
-      if (!rendered && !isAdjusted && !wasAdjusted)
+      VPX::Window* const wnd = output.GetWindow();
+      // Drop the pass when nothing is rendered (avoids a useless clear), except:
+      // - on the first frame without content after content was rendered: the clear must be presented once,
+      //   or the swapchain would keep its last presented frame as a stale image (this also covers session
+      //   switches, the rendered state carrying over in-place transitions). Only when the window is showing:
+      //   presenting to a hidden window is useless, it can not hold a visible stale image (hidden windows
+      //   with content are only produced by VR desktop mode switches, which do not render here), and the
+      //   kept frame must not trigger showing the window (see below) when no content is rendered
+      // - once after adjusting, to remove the highlight frame
+      const bool mustClear = wasRendered && wnd != nullptr && wnd->IsVisible();
+      if (!rendered && !isAdjusted && !wasAdjusted && !mustClear)
       {
          m_renderDevice->GetCurrentPass()->ClearCommands();
       }
       else
       {
-         VPX::Window* const wnd = output.GetWindow();
          // Only show ancillary outputs once the playfield window itself is visible: an ancillary window shown
          // (thereby activated) before the playfield's own show & raise can be demoted by the window manager
          // (minimized or left behind it), a state that would otherwise never be repaired (issue #4202).
          // A minimized window is only restored shortly after that show: one minimized later by the user stays minimized
-         if (g_pplayer->m_playfieldWnd->IsVisible())
+         if (g_pplayer->m_playfieldWnd->IsVisible() && g_pplayer->m_playMode != Player::PlayMode::CaptureAttract)
          {
             constexpr uint32_t demotionRepairDelay = 3000; // [ms]
             if (!wnd->IsVisible())
             {
                wnd->Show();
-               m_ancillaryWndShowTime[window] = msec();
+               m_ancillaryWndShowTime[window] = SDL_GetTicks();
             }
-            else if (wnd->IsMinimized() && (msec() - m_ancillaryWndShowTime[window]) < demotionRepairDelay)
+            else if (wnd->IsMinimized() && (SDL_GetTicks() - m_ancillaryWndShowTime[window]) < demotionRepairDelay)
                wnd->Show();
          }
 
@@ -2314,7 +2401,7 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
             assert(false); // This is disabled for the time being
             static std::array<string, 3> tonemapPassNames = { "Backglass Tonemap"s, "ScoreView Tonemap"s, "Topper Tonemap"s };
             const string& tonemapPassName = tonemapPassNames[window - VPXWindowId::VPXWINDOW_Backglass];
-            const float jitter = (float)((msec() & 2047) / 1000.0);
+            const float jitter = (float)((SDL_GetTicks() & 2047) / 1000.0);
             rd->ResetRenderState();
             rd->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
             rd->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
@@ -2352,6 +2439,8 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
                      / maxDisplayLuminance, // Apply SDR whitepoint (1.0 -> white point in nits), then scale down by maximum luminance (in nits) of display to get a relative value before before tonemapping, equal to 1/GetHDRHeadRoom()
                   maxDisplayLuminance / 10000.f, // Apply back maximum luminance in nits of display after tonemapping, scaled down to PQ limits (1.0 is 10000 nits)
                   1.f);
+               // Note: only used by the WCG technique (fb_wcgtonemap), which this path does not use. If it ever does, the highlight mapping needs
+               // the same setup as RenderView::SetupTonemapping (Player.HDRHighlightMapping, PrecompBT2390Tonemap, spline2.z as mode selector)
                float spline_params[6];
                PrecompSplineTonemap(maxDisplayLuminance, spline_params);
                rd->m_FBShader->SetVector(ShaderUniform::spline1, spline_params[0], spline_params[1], spline_params[2], spline_params[3]);
@@ -2368,6 +2457,31 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
             rd->m_FBShader->SetVector(ShaderUniform::agx_params, agx_params[0], agx_params[1], agx_params[2], agx_params[3]);
             rd->DrawFullscreenTexturedQuad(rd->m_FBShader);
          }
+#if defined(ENABLE_BGFX)
+         else if (outputRT == m_ancillaryWndSdrRT[window].get())
+         {
+            // HDR backbuffer (experimental Player.HDRAncillaryWindows): convert the sRGB composition to it, with white at the display SDR white
+            // level, like the LiveUI (see fs_imgui.sc)
+            static std::array<string, 3> encodePassNames = { "Backglass HDR Encoding"s, "ScoreView HDR Encoding"s, "Topper HDR Encoding"s };
+            RenderTarget* const backBuffer = wnd->GetBackBuffer();
+            const bool pq = wnd->GetBackBufferColorSpace() == VPX::BackBufferColorSpace::HDR10_PQ;
+            const float sdrWhite = wnd->GetSDRWhitePoint(); // In multiples of 80 nits
+            rd->ResetRenderState();
+            rd->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_FALSE);
+            rd->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
+            rd->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_FALSE);
+            rd->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
+            rd->SetRenderTarget(encodePassNames[window - VPXWindowId::VPXWINDOW_Backglass], backBuffer, false, true);
+            rd->AddRenderTargetDependency(outputRT, false);
+            rd->m_FBShader->SetTexture(ShaderUniform::tex_fb_filtered, outputRT->GetColorSampler());
+            rd->m_FBShader->SetTechnique(ShaderTechnique::fb_output_encode);
+            rd->m_FBShader->SetVector(ShaderUniform::w_h_height, (float)(1.0 / outputRT->GetWidth()), (float)(1.0 / outputRT->GetHeight()),
+               (float)(1.0 / backBuffer->GetWidth()), (float)(1.0 / backBuffer->GetHeight()));
+            // sRGB input, scaled to the SDR white level in output units (HDR10: 1.0 is 10000 nits, scRGB: 1.0 is 80 nits), see fs_pp_copy.sc
+            rd->m_FBShader->SetVector(ShaderUniform::exposure_wcg, pq ? sdrWhite * (80.f / 10000.f) : sdrWhite, 0.f, pq ? 1.f : 0.f, 0.f);
+            rd->DrawFullscreenTexturedQuad(rd->m_FBShader);
+         }
+#endif
       }
    }
 
@@ -2378,6 +2492,23 @@ RenderProbe::ReflectionMode Renderer::GetMaxReflectionMode() const
 {
    // For dynamic mode, static reflections are not available so adapt the mode
    return !IsUsingStaticPrepass() && m_maxReflectionMode >= RenderProbe::REFL_STATIC ? RenderProbe::REFL_DYNAMIC : m_maxReflectionMode;
+}
+
+void Renderer::SetPFReflectionMode(RenderProbe::ReflectionMode mode)
+{
+   if (m_maxReflectionMode == mode)
+      return;
+   m_maxReflectionMode = mode;
+   MarkStaticsDirty(); // Static reflections are baked into the accumulated static prerender
+}
+
+void Renderer::SetAOMode(int mode)
+{
+   if (GetSelectedAOMode() == mode)
+      return;
+   m_disableAO = (mode == 0);
+   m_dynamicAO = (mode == 2);
+   MarkStaticsDirty(); // Static AO is baked into the accumulated static prerender
 }
 
 int Renderer::GetAOMode() const // 0=Off, 1=Static, 2=Dynamic

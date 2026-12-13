@@ -10,6 +10,7 @@
 #include "ui/live/LiveUI.h"
 #include "input/PlungerHandler.h"
 #include "physics/cabinet/NudgeHandler.h"
+#include "media/MediaPlayer.h"
 
 VPXPluginAPIImpl* VPXPluginAPIImpl::s_instance = nullptr;
 
@@ -114,7 +115,7 @@ void MSGPIAPI VPXPluginAPIImpl::SetActiveViewSetup(VPXViewSetupDef* view)
    viewSetup.mViewX = view->viewX;
    viewSetup.mViewY = view->viewY;
    viewSetup.mViewZ = view->viewZ;
-   g_pplayer->m_renderer->InitLayout();
+   g_pplayer->m_renderer->InvalidateLayout();
 }
 
 
@@ -320,7 +321,10 @@ void MSGPIAPI VPXPluginAPIImpl::DeleteTexture(VPXTexture texture)
          VPXTextureBlock* tex = reinterpret_cast<VPXTextureBlock*>(context);
          if (tex)
          {
-            if (g_pplayer && g_pplayer->GetCloseState() != Player::CS_CLOSED)
+            // The render device stays alive for the whole duration of the player teardown (it is
+            // destroyed as a member, after the destructor's body), so textures deleted while closing
+            // must still be unloaded or their GPU upload would leak until bgfx::shutdown asserts
+            if (g_pplayer && g_pplayer->m_renderer && g_pplayer->m_renderer->m_renderDevice)
             {
                if (tex->tex)
                   g_pplayer->m_renderer->m_renderDevice->m_texMan.UnloadTexture(tex->tex.get());
@@ -563,7 +567,7 @@ void VPXPluginAPIImpl::OnGameStart()
    m_actionMap[VPXACTION_StartGame] = { inputManager.GetStartActionId(), -1 };
    m_actionMap[VPXACTION_Lockbar] = { inputManager.GetLockbarActionId(), -1 };
    //m_actionMap[VPXACTION_Pause] = { inputManager.GetPauseActionId(), -1 };
-   m_actionMap[VPXACTION_PerfOverlay] = { inputManager.GetLeftFlipperActionId(), -1 };
+   m_actionMap[VPXACTION_PerfOverlay] = { inputManager.GetPerfOverlayActionId(), -1 };
    m_actionMap[VPXACTION_OpenInGameUI] = { inputManager.GetOpenInGameUIActionId(), -1 };
    m_actionMap[VPXACTION_ExitGame] = { inputManager.GetExitGameActionId(), -1 };
    //m_actionMap[VPXACTION_InGameUI] = { inputManager.GetIn(), -1 };
@@ -688,6 +692,7 @@ VPXPluginAPIImpl::VPXPluginAPIImpl(MsgPI::MsgPluginManager& pluginManager, Setti
    , m_onGameEndMsgId(m_msgApi.GetMsgID(VPXPI_NAMESPACE, VPXPI_EVT_ON_GAME_END))
    , m_getLoggingAPIMsgId(m_msgApi.GetMsgID(LOGPI_NAMESPACE, LOGPI_MSG_GET_API))
    , m_getScriptingAPIMsgId(m_msgApi.GetMsgID(SCRIPTPI_NAMESPACE, SCRIPTPI_MSG_GET_API))
+   , m_getMediaAPIMsgId(m_msgApi.GetMsgID(MEDIAPI_NAMESPACE, MEDIAPI_MSG_GET_API))
 {
    assert(s_instance == nullptr);
    s_instance = this;
@@ -717,12 +722,26 @@ VPXPluginAPIImpl::VPXPluginAPIImpl(MsgPI::MsgPluginManager& pluginManager, Setti
 
    m_api.RunScript = RunScript;
 
+   m_api.UpdateTextureFromFrame = MediaUpdateTextureFromFrame;
+
+   // Media decoding API
+   m_mediaApi.version = 1;
+   m_mediaApi.Open = MediaOpen;
+   m_mediaApi.GetInfo = MediaGetInfo;
+   m_mediaApi.Read = MediaRead;
+   m_mediaApi.Seek = MediaSeek;
+   m_mediaApi.SetVideoFrameSize = MediaSetVideoFrameSize;
+   m_mediaApi.ReleaseFrame = MediaReleaseFrame;
+   m_mediaApi.GetFramePixels = MediaGetFramePixels;
+   m_mediaApi.Close = MediaClose;
+
    m_vpxPlugin = pluginManager.RegisterPlugin(
       "vpx"s, "VPX"s, "Visual Pinball X"s, ""s, ""s, "https://github.com/vpinball/vpinball"s, //
       [](const uint32_t, const MsgPluginAPI*) { /* Load: nothing to do */ }, //
       []() { /* Load: nothing to do */ });
    m_vpxPlugin->Load(&m_msgApi);
    m_msgApi.SubscribeMsg(m_vpxPlugin->m_endpointId, m_getVPXAPIMsgId, &OnGetVPXPluginAPI, this);
+   m_msgApi.SubscribeMsg(m_vpxPlugin->m_endpointId, m_getMediaAPIMsgId, &OnGetMediaAPI, this);
 
    // Plugin settings & UI sheets APIs (MsgPlugin settings + PagedUI)
    m_pluginUI = std::make_unique<VPXPluginPagedUI>(pluginManager, m_msgApi, m_vpxPlugin->m_endpointId, settings);
@@ -771,6 +790,8 @@ VPXPluginAPIImpl::~VPXPluginAPIImpl()
 
    m_msgApi.UnsubscribeMsg(m_getVPXAPIMsgId, &OnGetVPXPluginAPI, this);
    m_msgApi.ReleaseMsgID(m_getVPXAPIMsgId);
+   m_msgApi.UnsubscribeMsg(m_getMediaAPIMsgId, &OnGetMediaAPI, this);
+   m_msgApi.ReleaseMsgID(m_getMediaAPIMsgId);
    m_msgApi.UnsubscribeMsg(m_getLoggingAPIMsgId, &OnGetLoggingPluginAPI, this);
    m_msgApi.ReleaseMsgID(m_getLoggingAPIMsgId);
    m_msgApi.UnsubscribeMsg(m_getScriptingAPIMsgId, &OnGetScriptablePluginAPI, this);
@@ -810,3 +831,84 @@ void VPXPluginAPIImpl::OnGetLoggingPluginAPI(const unsigned int msgId, void* use
    LoggingPluginAPI** pResult = static_cast<LoggingPluginAPI**>(msgData);
    *pResult = &pi.m_loggingApi;
 }
+
+
+///////////////////////////////////////////////////////////////////////////////
+// Media decoding
+
+void VPXPluginAPIImpl::OnGetMediaAPI(const unsigned int msgId, void* userData, void* msgData)
+{
+   VPXPluginAPIImpl& pi = *static_cast<VPXPluginAPIImpl*>(userData);
+   MediaAPI** pResult = static_cast<MediaAPI**>(msgData);
+   *pResult = &pi.m_mediaApi;
+}
+
+Media MSGPIAPI VPXPluginAPIImpl::MediaOpen(const char* path, unsigned int flags)
+{
+   assert(flags == MEDIA_OPEN_DEFAULT);
+   if (path == nullptr)
+      return nullptr;
+   VPX::MediaPlayer* media = VPX::MediaPlayer::TryOpen(path);
+   if (media == nullptr) // FFmpeg runtime not available
+      return nullptr;
+   if (!media->IsOpen())
+   {
+      delete media;
+      return nullptr;
+   }
+   return media;
+}
+
+void MSGPIAPI VPXPluginAPIImpl::MediaGetInfo(Media media, MediaInfo* info)
+{
+   if (media == nullptr || info == nullptr)
+      return;
+   static_cast<VPX::MediaPlayer*>(media)->GetInfo(info);
+}
+
+int MSGPIAPI VPXPluginAPIImpl::MediaRead(Media media, MediaOutput* output)
+{
+   if (media == nullptr || output == nullptr)
+      return -1;
+   return static_cast<VPX::MediaPlayer*>(media)->Read(output);
+}
+
+int MSGPIAPI VPXPluginAPIImpl::MediaSeek(Media media, double position)
+{
+   if (media == nullptr)
+      return -1;
+   return static_cast<VPX::MediaPlayer*>(media)->Seek(position);
+}
+
+void MSGPIAPI VPXPluginAPIImpl::MediaSetVideoFrameSize(Media media, unsigned int width, unsigned int height)
+{
+   if (media == nullptr)
+      return;
+   static_cast<VPX::MediaPlayer*>(media)->SetVideoFrameSize(width, height);
+}
+
+void MSGPIAPI VPXPluginAPIImpl::MediaReleaseFrame(Media media, MediaFrame frame)
+{
+   if (media == nullptr)
+      return;
+   static_cast<VPX::MediaPlayer*>(media)->ReleaseFrame(frame);
+}
+
+void MSGPIAPI VPXPluginAPIImpl::MediaUpdateTextureFromFrame(Media media, MediaFrame frame, VPXTexture* texture)
+{
+   if (media == nullptr || frame == nullptr || texture == nullptr)
+      return;
+   const uint8_t* data = nullptr;
+   unsigned int width = 0, height = 0;
+   if (static_cast<VPX::MediaPlayer*>(media)->GetFramePixels(frame, &data, &width, &height) == 0)
+      UpdateTexture(texture, width, height, VPXTextureFormat::VPXTEXFMT_sRGBA8, data);
+}
+
+int MSGPIAPI VPXPluginAPIImpl::MediaGetFramePixels(Media media, MediaFrame frame, const uint8_t** data, unsigned int* width, unsigned int* height)
+{
+   if (media == nullptr || frame == nullptr || data == nullptr || width == nullptr || height == nullptr)
+      return -1;
+   return static_cast<VPX::MediaPlayer*>(media)->GetFramePixels(frame, data, width, height);
+}
+
+void MSGPIAPI VPXPluginAPIImpl::MediaClose(Media media) { delete static_cast<VPX::MediaPlayer*>(media); }

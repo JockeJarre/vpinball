@@ -11,6 +11,7 @@
 #include "parts/pintable.h"
 #include "renderer/Renderer.h"
 #include "ui/LoadProgress.h"
+#include "ui/live/LiveUI.h"
 #include "VPXProgress.h"
 #include "WebServer.h"
 
@@ -124,14 +125,17 @@ void VPinballLib::AppIterate()
 
          m_captureInProgress = true;
 
-         g_pplayer->m_renderer->m_renderDevice->CaptureScreenshot({ g_pplayer->m_playfieldWnd }, { imagePath },
-            [this, imagePath](bool success) {
+         g_pplayer->m_renderer->m_renderDevice->CaptureScreenshot({ g_pplayer->m_playfieldWnd }, {}, { imagePath },
+            [this, imagePath](bool success)
+            {
                m_captureInProgress = false;
 
-               if (success) {
+               if (success)
+               {
                   PLOGI.printf("Screenshot saved: %s", imagePath.string().c_str());
                }
-               else {
+               else
+               {
                   PLOGE.printf("Failed to save screenshot: %s", imagePath.string().c_str());
                }
 
@@ -145,10 +149,11 @@ void VPinballLib::AppIterate()
 
       m_gameLoop = nullptr;
 
-      // If the session was ended by a table switch request to a different base table, take it over and
-      // restart a new player on the requested table (all played tables are CComObject<PinTable> instances)
-      Player::PlayMode nextMode = Player::PlayMode::Play;
-      PinTable* const nextTable = g_pplayer->TakeTableSwitch(nextMode);
+      // If the session was ended by a session switch request (table switch to a different base table, or
+      // a session restart like a VR play test), take it over and restart a new player on the requested
+      // table (all played tables are CComObject<PinTable> instances)
+      Player::SessionSwitch sessionSwitch;
+      const bool hasNext = g_pplayer->TakeTableSwitch(sessionSwitch);
 
       delete g_pplayer;
       g_pplayer = nullptr;
@@ -157,12 +162,15 @@ void VPinballLib::AppIterate()
       m_pTable->Release();
       m_pTable = nullptr;
 
-      if (nextTable != nullptr)
+      if (hasNext)
       {
-         m_pTable = static_cast<CComObject<PinTable>*>(nextTable);
+         m_pTable = static_cast<CComObject<PinTable>*>(sessionSwitch.table);
          static LoadProgress loadProgress;
          m_playerReadySent = false;
-         new Player(m_pTable, nextMode, loadProgress);
+         Player* const player = new Player(m_pTable, sessionSwitch.playMode, loadProgress, sessionSwitch.vr);
+         player->AdoptSuspendedSessions(std::move(sessionSwitch.suspended));
+         if (sessionSwitch.openEditor)
+            player->m_liveUI->OpenEditorUI();
          OnPlayerCreated();
       }
    }
@@ -213,7 +221,7 @@ bool VPinballLib::PollAppEvent(SDL_Event& event)
    if (m_inAppIterate)
       return false;
 
-   if (!m_playerReadySent && g_pplayer && g_pplayer->m_isLoading) {
+   if (!m_playerReadySent && g_pplayer && g_pplayer->m_isLoading && g_pplayer->m_loadingUI.m_pushedFrames >= 3) {
       m_playerReadySent = true;
       SendEvent(VPINBALL_EVENT_PLAYER_READY, nullptr);
    }

@@ -37,11 +37,13 @@ void LiveRenderContext::SetPaneProjection(const Matrix3D &mvp, const ImVec2 &ori
    m_projHalfH = halfH;
 }
 
-ImVec2 LiveRenderContext::Project(const Vertex3Ds &v) const
+ImVec2 LiveRenderContext::Project(const Vertex3Ds &v) const { return ProjectTransformed(v, m_spaceTransform); }
+
+ImVec2 LiveRenderContext::ProjectTransformed(const Vertex3Ds &v, const Matrix3D &spaceTransform) const
 {
    const float rClipWidth = m_hasPaneMvp ? m_projHalfW : (float)m_player->m_playfieldWnd->GetWidth() * 0.5f;
    const float rClipHeight = m_hasPaneMvp ? m_projHalfH : (float)m_player->m_playfieldWnd->GetHeight() * 0.5f;
-   const Matrix3D mvp = m_hasPaneMvp ? m_paneMvp : m_player->m_renderer->GetMVP().GetModelViewProj(0);
+   const Matrix3D mvp = spaceTransform * (m_hasPaneMvp ? m_paneMvp : m_player->m_renderer->GetMVP().GetModelViewProj(0));
    const float xp = mvp._11 * v.x + mvp._21 * v.y + mvp._31 * v.z + mvp._41;
    const float yp = mvp._12 * v.x + mvp._22 * v.y + mvp._32 * v.z + mvp._42;
    //const float zp = mvp._13 * v.x + mvp._23 * v.y + mvp._33 * v.z + mvp._43;
@@ -84,16 +86,45 @@ void LiveRenderContext::DrawHitObjects(IEditable *editable) const
 {
    if (m_drawlist)
    {
+      const vector<HitObject *> &hitObjects = m_player->m_physics->GetUIHitObjects(editable);
+      if (hitObjects.empty())
+         return;
+      // Skip parts whose colliders project fully off-screen: the drawing cost scales with the
+      // part's collider count (curve parts can have hundreds of segment colliders)
+      FRect3D bounds;
+      bounds.Clear();
+      for (const HitObject *const pho : hitObjects)
+         bounds.Extend(pho->m_hitBBox);
+      ImVec2 pMin(FLT_MAX, FLT_MAX), pMax(-FLT_MAX, -FLT_MAX);
+      bool behindCamera = false;
+      for (int i = 0; i < 8; i++)
+      {
+         const ImVec2 p
+            = ProjectTransformed(Vertex3Ds((i & 1) ? bounds.right : bounds.left, (i & 2) ? bounds.bottom : bounds.top, (i & 4) ? bounds.zhigh : bounds.zlow), m_colliderSpaceTransform);
+         if (p.x == FLT_MAX)
+         {
+            behindCamera = true;
+            break;
+         }
+         pMin.x = min(pMin.x, p.x);
+         pMin.y = min(pMin.y, p.y);
+         pMax.x = max(pMax.x, p.x);
+         pMax.y = max(pMax.y, p.y);
+      }
+      // Not culled when partly behind the camera: the projected front corners do not bound what is on screen
+      const ImVec2 cMin = m_drawlist->GetClipRectMin(), cMax = m_drawlist->GetClipRectMax();
+      if (!behindCamera && (pMax.x < cMin.x || pMin.x > cMax.x || pMax.y < cMin.y || pMin.y > cMax.y))
+         return;
       auto project = [this](Vertex3Ds v)
       {
-         const ImVec2 pt = Project(v);
+         const ImVec2 pt = ProjectTransformed(v, m_colliderSpaceTransform);
          return Vertex2D(pt.x, pt.y);
       };
       const ImU32 color = GetColor(m_isSelected);
       const ImU32 alpha = (color & 0x00FFFFFFu) | 0x20000000u;
       ImGui::PushStyleColor(ImGuiCol_PlotLines, color);
       ImGui::PushStyleColor(ImGuiCol_PlotHistogram, alpha);
-      for (auto pho : m_player->m_physics->GetUIHitObjects(editable))
+      for (auto pho : hitObjects)
          pho->DrawUI(project, m_drawlist, true);
       ImGui::PopStyleColor(2);
    }
@@ -126,5 +157,4 @@ void LiveRenderContext::DrawWireframe(IEditable *editable) const
       g_pplayer->m_renderer->DrawWireframe(editable, fillColor, edgeColor, m_shadeMode != Renderer::ShadeMode::NoDepthWireframe);
    }
 }
-
 }

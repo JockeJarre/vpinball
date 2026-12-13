@@ -25,17 +25,13 @@ Surface::~Surface()
 Surface *Surface::CopyForPlay() const
 {
    STANDARD_EDITABLE_WITH_DRAGPOINT_COPY_FOR_PLAY_IMPL(Surface, m_curve)
-   dst->m_isWall = m_isWall;
    dst->m_isDropped = m_isDropped;
    return dst;
 }
 
-#define LinkProp(field, prop)                                                                                                                                                                \
-   field = m_isWall ? (fromMouseClick ? g_settingsService.GetAppSettings().GetDefaultPropsWall_##prop() : Settings::GetDefaultPropsWall_##prop##_Default()) \
-                    : (fromMouseClick ? g_settingsService.GetAppSettings().GetDefaultPropsTarget_##prop() : Settings::GetDefaultPropsTarget_##prop##_Default())
+#define LinkProp(field, prop) field = fromMouseClick ? g_settingsService.GetAppSettings().GetDefaultPropsWall_##prop() : Settings::GetDefaultPropsWall_##prop##_Default()
 HRESULT Surface::Init(const float x, const float y, const bool fromMouseClick, const bool forPlay)
 {
-   m_isWall = true;
    SetDefaults(fromMouseClick);
 
    float width, length;
@@ -50,54 +46,6 @@ HRESULT Surface::Init(const float x, const float y, const bool fromMouseClick, c
    return S_OK;
 }
 
-#if 0
-HRESULT Surface::InitTarget(const float x, const float y, const bool fromMouseClick)
-{
-   m_isWall = false;
-
-   float width, length;
-   LinkProp(width, Width);
-   LinkProp(length, Length);
-
-   m_curve.PushPoint(std::make_unique<DragPoint>(&m_curve, x - width, y - length, 0.f, false));
-   auto pdp = std::make_unique<DragPoint>(&m_curve, x - width, y + length, 0.f, false);
-   pdp->SetAutoTextureCoordinate(false);
-   m_curve.PushPoint(std::move(pdp));
-   pdp = std::make_unique<DragPoint>(&m_curve, x + width, y + length, 0.f, false);
-   pdp->SetAutoTextureCoordinate(false);
-   pdp->SetTextureCoordinateU(1.0f);
-   m_curve.PushPoint(std::move(pdp));
-   m_curve.PushPoint(std::make_unique<DragPoint>(&m_curve, x + 30.0f, y - 6.0f, 0.f, false));
-
-   //SetDefaults();
-   //Set separate defaults for targets (SetDefaults sets the Wall defaults)
-   LinkProp(m_timerEnabled, TimerEnabled);
-   LinkProp(m_timerInterval, TimerInterval);
-   LinkProp(m_d.m_hitEvent, HitEvent);
-   LinkProp(m_d.m_threshold, HitThreshold);
-   LinkProp(m_d.m_slingshot_threshold, SlingshotThreshold);
-   m_d.m_inner = true; //!! Deprecated, do not use anymore
-   LinkProp(m_d.m_szImage, TopImage);
-   LinkProp(m_d.m_szSideImage, SideImage);
-   LinkProp(m_d.m_droppable, Droppable);
-   LinkProp(m_d.m_flipbook, Flipbook);
-   LinkProp(m_d.m_isBottomSolid, IsBottomSolid);
-   LinkProp(m_d.m_heightbottom, HeightBottom);
-   LinkProp(m_d.m_heighttop, HeightTop);
-   LinkProp(m_d.m_displayTexture, DisplayTexture);
-   LinkProp(m_d.m_slingshotforce, SlingshotForce);
-   LinkProp(m_d.m_slingshotAnimation, SlingshotAnimation);
-   LinkProp(m_d.m_elasticity, Elasticity);
-   LinkProp(m_d.m_elasticityFalloff, ElasticityFallOff);
-   LinkProp(m_d.m_friction, Friction);
-   LinkProp(m_d.m_scatter, Scatter);
-   LinkProp(m_d.m_topBottomVisible, Visible);
-   LinkProp(m_d.m_sideVisible, SideVisible);
-   LinkProp(m_d.m_collidable, Collidable);
-   return S_OK;
-}
-#endif
-
 void Surface::SetDefaults(const bool fromMouseClick)
 {
    LinkProp(m_d.m_hitEvent, HitEvent);
@@ -107,7 +55,8 @@ void Surface::SetDefaults(const bool fromMouseClick)
    LinkProp(m_d.m_szSideImage, SideImage);
    LinkProp(m_d.m_droppable, Droppable);
    LinkProp(m_d.m_flipbook, Flipbook);
-   LinkProp(m_d.m_isBottomSolid, IsBottomSolid);
+   // Walls placed in the editor default to a solid bottom, while loaded walls that do not define it are not solid
+   m_d.m_isBottomSolid = fromMouseClick && g_settingsService.GetAppSettings().GetDefaultPropsWall_IsBottomSolid();
    LinkProp(m_d.m_heightbottom, HeightBottom);
    LinkProp(m_d.m_heighttop, HeightTop);
    LinkProp(m_d.m_displayTexture, DisplayTexture);
@@ -135,7 +84,7 @@ void Surface::SetDefaultPhysics(const bool fromMouseClick)
 
 void Surface::WriteRegDefaults()
 {
-#define LinkProp(field, prop) { if (m_isWall) g_settingsService.GetAppSettings().SetDefaultPropsWall_##prop(field, false); else g_settingsService.GetAppSettings().SetDefaultPropsTarget_##prop(field, false); }
+#define LinkProp(field, prop) g_settingsService.GetAppSettings().SetDefaultPropsWall_##prop(field, false)
    LinkProp(m_d.m_hitEvent, HitEvent);
    LinkProp(m_d.m_threshold, HitThreshold);
    LinkProp(m_d.m_slingshot_threshold, SlingshotThreshold);
@@ -149,6 +98,10 @@ void Surface::WriteRegDefaults()
    LinkProp(m_d.m_displayTexture, DisplayTexture);
    LinkProp(m_d.m_slingshotforce, SlingshotForce);
    LinkProp(m_d.m_slingshotAnimation, SlingshotAnimation);
+   LinkProp(m_d.m_elasticity, Elasticity);
+   LinkProp(m_d.m_elasticityFalloff, ElasticityFallOff);
+   LinkProp(m_d.m_friction, Friction);
+   LinkProp(m_d.m_scatter, Scatter);
    LinkProp(m_d.m_topBottomVisible, Visible);
    LinkProp(m_d.m_sideVisible, SideVisible);
    LinkProp(m_d.m_collidable, Collidable);
@@ -165,7 +118,7 @@ void Surface::WriteRegDefaults()
 
 void Surface::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
    vector<RenderVertex> vvertex;
@@ -183,20 +136,17 @@ void Surface::PhysicSetup(PhysicsEngine* physics, const bool isUI)
    const float bottom = m_d.m_heightbottom;
    const float top = m_d.m_heighttop;
 
+   // The UI quadtree is a single quadtree in the playfield space: UI colliders bake the part's reference space transform
+   const Matrix3D uiSpace = isUI ? m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform : Matrix3D::MatrixIdentity();
+
    for (int i = 0; i < count; ++i)
    {
       const RenderVertex * const pv1 = &vvertex[i];
 
-      rgv3Dt[i].x = pv1->x;
-      rgv3Dt[i].y = pv1->y;
-      rgv3Dt[i].z = top;
+      rgv3Dt[i] = uiSpace * Vertex3Ds(pv1->x, pv1->y, top);
 
       if (m_d.m_isBottomSolid || isUI)
-      {
-         rgv3Db[count - 1 - i].x = pv1->x;
-         rgv3Db[count - 1 - i].y = pv1->y;
-         rgv3Db[count - 1 - i].z = bottom;
-      }
+         rgv3Db[count - 1 - i] = uiSpace * Vertex3Ds(pv1->x, pv1->y, bottom);
 
       const RenderVertex &pv2 = vvertex[(i + 1) % count];
       const RenderVertex &pv3 = vvertex[(i + 2) % count];
@@ -216,6 +166,7 @@ void Surface::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 
 void Surface::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
+   ReleaseHitObjects(isUI);
    if (!isUI)
    {
       m_vlinesling.clear();
@@ -251,7 +202,7 @@ void Surface::SetupHitObject(PhysicsEngine* physics, HitObject * const obj, cons
       obj->m_threshold = m_d.m_threshold;
    }
 
-   physics->AddCollider(obj, isUI);
+   AddHitObject(physics, obj, isUI);
    if (!isUI)
    {
       m_vhoCollidable.push_back(obj); //remember hit components of wall
@@ -267,17 +218,23 @@ void Surface::AddLine(PhysicsEngine *physics, const RenderVertex &pv1, const Ren
    const float bottom = m_d.m_heightbottom;
    const float top = m_d.m_heighttop;
 
+   // The UI quadtree is a single quadtree in the playfield space: UI colliders bake the part's reference space transform
+   const Matrix3D uiSpace = isUI ? m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform : Matrix3D::MatrixIdentity();
+
    const auto addLineSeg = [&](const RenderVertex &pa, const RenderVertex &pb, const bool slingMesh) -> LineSegSlingshot *
    {
+      const Vertex3Ds sa = uiSpace * Vertex3Ds(pa.x, pa.y, bottom);
+      const Vertex3Ds sb = uiSpace * Vertex3Ds(pb.x, pb.y, bottom);
+      const float sTop = (uiSpace * Vertex3Ds(pa.x, pa.y, top)).z;
       LineSeg *plineseg;
       LineSegSlingshot *plinesling = nullptr;
       if (!pv1.slingshot)
       {
-         plineseg = new LineSeg(this, pa, pb, bottom, top);
+         plineseg = new LineSeg(this, Vertex2D(sa.x, sa.y), Vertex2D(sb.x, sb.y), sa.z, sTop);
       }
       else
       {
-         plinesling = new LineSegSlingshot(this, pa, pb, bottom, top);
+         plinesling = new LineSegSlingshot(this, Vertex2D(sa.x, sa.y), Vertex2D(sb.x, sb.y), sa.z, sTop);
          plineseg = (LineSeg *)plinesling;
 
          plinesling->m_force = m_d.m_slingshotforce;
@@ -1303,9 +1260,6 @@ STDMETHODIMP Surface::put_IsBottomSolid(VARIANT_BOOL newVal)
 
 STDMETHODIMP Surface::get_IsDropped(VARIANT_BOOL *pVal)
 {
-   if (!g_pplayer)
-      return E_FAIL;
-
    *pVal = FTOVB(m_isDropped);
    return S_OK;
 }

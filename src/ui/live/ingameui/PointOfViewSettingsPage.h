@@ -16,7 +16,8 @@ public:
 
    void Open(bool isBackwardAnimation) override;
    void Close(bool isBackwardAnimation) override;
-   void Render(float elapsed) override;
+   void Update(float elapsedS) override;
+   void CollectPanes(vector<InGameUIPane>& panes) override;
    void Save() override;
    void ResetToStoredValues() override;
    void ResetToDefaults() override;
@@ -35,6 +36,8 @@ private:
    bool m_lockScale = true;
    ViewSetup m_initialViewSetup;
    vec3 m_playerPos;
+   int m_pendingAutoFitMode = 0;
+   float m_pendingAutoFitPos = 0.05f;
    bool m_staticPrepassDisabled = false;
 
    unsigned int m_glassNotifId = 0;

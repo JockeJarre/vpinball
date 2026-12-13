@@ -51,6 +51,7 @@ public:
    void AddItem(const wstring& name, IDispatch *dispatch, const bool global);
    void RemoveItem(IScriptable *const piscript);
    void Evaluate(const string &script, bool isDebugStatement);
+   void Parse(const string &script); // Compiles without running anything (syntax check): errors go to the error handler
    bool HasError() const { return m_hasError || (m_pScript == nullptr); }
    void GetScriptDispatch(IDispatch **ppdisp) const;
 
@@ -106,6 +107,7 @@ private:
    std::function<bool()> m_hangWatchGate; // Assigned before the watchdog thread starts, cleared after it joins
    std::thread m_hangWatchThread;
    std::atomic<bool> m_hangWatchStop { false };
+   std::atomic<bool> m_hangInterrupted { false }; // The watchdog interrupted the script: the engine is to be resumed before the next script call
    std::atomic<int> m_scriptCallDepth { 0 };
    std::atomic<uint64_t> m_scriptEnterUsec { 0 };
    std::atomic<int> m_scriptModalCount { 0 };

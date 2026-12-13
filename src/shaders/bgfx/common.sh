@@ -151,7 +151,6 @@ float atan2_approx(const float y, const float x)
 	                  + (0.211868/*C3*/ * r * r - 0.987305/*C1*/) * ((x < 0.) ? -r : r);
 	return (y < 0.) ? -angle : angle;
 }
-#endif
 
 float atan2_approx_div2PI(const float y, const float x)
 {
@@ -169,7 +168,6 @@ float atan2_approx_div2PI(const float y, const float x)
 	return (y < 0.) ? -angle : angle;
 }
 
-#if 0
 float asin_approx(const float v)
 {
     const float x = abs(v);
@@ -178,7 +176,6 @@ float asin_approx(const float v)
     const float res = (-0.155972/*C1*/ * x + 1.56467/*C0*/) * sqrt(1. - x);
     return (v >= 0.) ? (0.5*PI) - res : -(0.5*PI) + res;
 }
-#endif
 
 float asin_approx_divPI(const float v)
 {
@@ -190,12 +187,15 @@ float asin_approx_divPI(const float v)
     const float res = ((-0.155972/PI)/*C1*/ * x + (1.56467/PI)/*C0*/) * sqrt(1. - x);
     return (v >= 0.) ? 0.5 - res : -0.5 + res;
 }
+#endif
 
 vec2 ray_to_equirectangular_uv(const vec3 ray)
 {
-   return vec2( // remap to 2D envmap coords
-		0.5 + atan2_approx_div2PI(ray.y, ray.x),
-		acos_approx_divPI(ray.z));
+   // Remap to 2D envmap coords. Native atan2/acos: polynomial approximations precise and continuous enough are hardly cheaper.
+   // The longitude is undefined at the poles (atan2(0, 0) is NaN or undefined depending on the backend), and a normalized
+   // ray may slightly exceed 1 in z (acos would be NaN)
+   const float u = (abs(ray.x) + abs(ray.y) > FLT_MIN_VALUE) ? atan2(ray.y, ray.x) * (0.5 / PI) : 0.;
+   return vec2(0.5 + u, acos(clamp(ray.z, -1., 1.)) * (1. / PI));
 }
 
 #if 0
@@ -286,7 +286,7 @@ vec3 InvGamma(const vec3 color) //!! use hardware support? D3DSAMP_SRGBTEXTURE
 
 // Linear sRGB, normalized so that 1.0 is 10000 nits, to the HDR10/BT.2100 encoding that a PQ
 // (SMPTE ST.2084) backbuffer expects: HDR10 (497,497,497) is D65 white at 80 nits, (1023,1023,1023)
-// is D65 white at 10000. fs_pp_tonemap.sc open codes the same steps for the scene, keep both in sync!
+// is D65 white at 10000. Used for the scene output (fs_pp_tonemap.sc), the UI and the ancillary window conversions
 vec3 LinearSRGBToPQBT2020(const vec3 color)
 {
     const mat3 LINEAR_SRGB_TO_LINEAR_REC2020 = mtxFromRows3
@@ -301,8 +301,52 @@ vec3 LinearSRGBToPQBT2020(const vec3 color)
     const float c1 =  3424. / 4096.;
     const float c2 = (2413. / 4096.) * 32.;
     const float c3 = (2392. / 4096.) * 32.;
-    const vec3 cp = pow(rec2020, vec3_splat(m1));
+    // Negative components (out of the BT.2020 gamut, from the color grade or from rounding) would give NaN in pow, which the float postprocess buffers keep and FXAA/SMAA/CAS spread
+    const vec3 cp = pow(max(rec2020, vec3_splat(0.0)), vec3_splat(m1));
     return pow((c1 + c2 * cp) / (1.0 + c3 * cp), vec3_splat(m2));
+}
+
+// SMPTE ST.2084 (PQ) transfer function for a single value, linear_v 1.0 is 10000 nits
+float PQEncode(const float linear_v)
+{
+    const float m1 = (2610. / 4096.) / 4.;
+    const float m2 = (2523. / 4096.) * 128.;
+    const float c1 =  3424. / 4096.;
+    const float c2 = (2413. / 4096.) * 32.;
+    const float c3 = (2392. / 4096.) * 32.;
+    const float cp = pow(max(linear_v, 0.0), m1);
+    return pow((c1 + c2 * cp) / (1.0 + c3 * cp), m2);
+}
+
+float PQDecode(const float pq)
+{
+    const float m1 = (2610. / 4096.) / 4.;
+    const float m2 = (2523. / 4096.) * 128.;
+    const float c1 =  3424. / 4096.;
+    const float c2 = (2413. / 4096.) * 32.;
+    const float c3 = (2392. / 4096.) * 32.;
+    const float ep = pow(saturate(pq), 1.0 / m2);
+    return pow(max(ep - c1, 0.0) / (c2 - c3 * ep), 1.0 / m1);
+}
+
+// Inverse of LinearSRGBToPQBT2020: HDR10/BT.2100 (PQ BT.2020) encoded values to linear sRGB (Rec.709 primaries), normalized
+// so that 1.0 is 10000 nits. BT.2020 colors outside of the Rec.709 gamut give negative components (kept, as scRGB can hold them)
+vec3 PQBT2020ToLinearSRGB(const vec3 color)
+{
+    const float m1 = (2610. / 4096.) / 4.;
+    const float m2 = (2523. / 4096.) * 128.;
+    const float c1 =  3424. / 4096.;
+    const float c2 = (2413. / 4096.) * 32.;
+    const float c3 = (2392. / 4096.) * 32.;
+    const vec3 ep = pow(saturate(color), vec3_splat(1.0 / m2));
+    const vec3 rec2020 = pow(max(ep - c1, vec3_splat(0.0)) / (c2 - c3 * ep), vec3_splat(1.0 / m1));
+    const mat3 LINEAR_REC2020_TO_LINEAR_SRGB = mtxFromRows3
+    (
+        vec3( 1.6605, -0.1246, -0.0182),
+        vec3(-0.5876,  1.1329, -0.1006),
+        vec3(-0.0728, -0.0083,  1.1187)
+    );
+    return mul(rec2020, LINEAR_REC2020_TO_LINEAR_SRGB);
 }
 
 vec3 InvToneMap(const vec3 color)

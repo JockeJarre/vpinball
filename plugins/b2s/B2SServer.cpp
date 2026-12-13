@@ -35,7 +35,7 @@ namespace B2S
 static const char* usedLEDTypeValues[] = { "Auto", "Rendered", "Dream7" };
 MSGPI_ENUM_VAL_SETTING(usedLEDTypeProp, "UsedLEDType", "Used LED type", "Force the LED display type (Auto = as declared by the .directb2s file)", true, 0, 3, usedLEDTypeValues, 0);
 MSGPI_INT_VAL_SETTING(allAnimationSlowDownProp, "AllAnimationSlowDown", "Global animation slowdown", "Slowdown factor applied to all backglass animations", true, 1, 100, 1);
-MSGPI_STRING_VAL_SETTING(animationSlowDownsProp, "AnimationSlowDowns", "Per-animation slowdowns", "Semicolon separated 'name=factor' animation slowdown overrides", true, "", 1024);
+MSGPI_STRING_VAL_SETTING(animationSlowDownsProp, "AnimationSlowDowns", "Per-animation slowdowns", "Semicolon separated 'name=factor' animation slowdown overrides (not used when the global animation slowdown is above 1)", true, "", 1024);
 
 void B2SServer::RegisterSettings(const MsgPluginAPI* const msgApi, unsigned int endpointId)
 {
@@ -84,27 +84,29 @@ namespace
       PagedUIItemDef& ledType = items[pos++];
       ledType = {};
       ledType.type = PAGEDUI_ITEM_ENUM;
-      ledType.id = "UsedLEDType";
-      ledType.label = "Used LED type";
-      ledType.tooltip = "Force the LED display type (Auto = as declared by the .directb2s file)";
+      ledType.id = usedLEDTypeProp.propId;
+      ledType.label = usedLEDTypeProp.name;
+      ledType.tooltip = usedLEDTypeProp.description;
       ledType.storage = PAGEDUI_STORAGE_HOST;
-      ledType.enumProp = { 0, 3, usedLEDTypeValues, 0, &LedTypeGet, &LedTypeSet };
+      ledType.enumProp = { usedLEDTypeProp.intDef.minVal, usedLEDTypeProp.intDef.maxVal - usedLEDTypeProp.intDef.minVal + 1, usedLEDTypeProp.intDef.values, usedLEDTypeProp.intDef.defVal,
+         &LedTypeGet, &LedTypeSet };
       PagedUIItemDef& allSlowdown = items[pos++];
       allSlowdown = {};
       allSlowdown.type = PAGEDUI_ITEM_INT;
-      allSlowdown.id = "AllAnimationSlowDown";
-      allSlowdown.label = "Global animation slowdown";
-      allSlowdown.tooltip = "Slowdown factor applied to all backglass animations";
+      allSlowdown.id = allAnimationSlowDownProp.propId;
+      allSlowdown.label = allAnimationSlowDownProp.name;
+      allSlowdown.tooltip = allAnimationSlowDownProp.description;
       allSlowdown.storage = PAGEDUI_STORAGE_HOST;
-      allSlowdown.intProp = { 1, 100, 1, nullptr, &AllSlowdownGet, &AllSlowdownSet };
+      allSlowdown.intProp
+         = { allAnimationSlowDownProp.intDef.minVal, allAnimationSlowDownProp.intDef.maxVal, allAnimationSlowDownProp.intDef.defVal, nullptr, &AllSlowdownGet, &AllSlowdownSet };
       PagedUIItemDef& slowdowns = items[pos++];
       slowdowns = {};
       slowdowns.type = PAGEDUI_ITEM_STRING;
-      slowdowns.id = "AnimationSlowDowns";
-      slowdowns.label = "Per-animation slowdowns";
-      slowdowns.tooltip = "Semicolon separated 'name=factor' animation slowdown overrides";
+      slowdowns.id = animationSlowDownsProp.propId;
+      slowdowns.label = animationSlowDownsProp.name;
+      slowdowns.tooltip = animationSlowDownsProp.description;
       slowdowns.storage = PAGEDUI_STORAGE_HOST;
-      slowdowns.stringProp = { "", &SlowdownsGet, &SlowdownsSet };
+      slowdowns.stringProp = { animationSlowDownsProp.stringDef.defVal, &SlowdownsGet, &SlowdownsSet };
       FillHeader(items[pos++], "Modify Backglass");
    }
 
@@ -209,14 +211,13 @@ namespace
          }
          displaysNode->InsertEndChild(e);
       }
-      tinyxml2::XMLPrinter printer;
-      xmlDoc.Print(&printer);
+      const string output = PrintXmlPreservingAttributeWhitespace(xmlDoc);
       std::filesystem::path tmpPath = path;
       tmpPath += ".tmp";
       std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
       if (out)
       {
-         out << printer.CStr();
+         out << output;
          out.close();
       }
       std::error_code ec;
@@ -604,6 +605,9 @@ std::shared_ptr<B2STable> B2SServer::AcquireB2STable()
    if (!m_b2s && m_loadedB2S.valid() && m_loadedB2S.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
    {
       m_b2s = m_loadedB2S.get();
+      // The file failed to load: no backglass (the future is now invalid, so it is not retried)
+      if (!m_b2s)
+         return m_b2s;
       // Document editing: the live configuration starts from the loaded file
       m_overlayDoc.displays = m_b2s->m_dmdDisplays;
       for (auto& display : m_overlayDoc.displays)

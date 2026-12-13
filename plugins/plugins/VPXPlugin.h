@@ -3,6 +3,7 @@
 #pragma once
 
 #include "MsgPlugin.h"
+#include "MediaPlugin.h"
 #include "ControllerPlugin.h"
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -145,6 +146,10 @@ typedef struct AncillaryRendererDef
    const char* name;          // Human readable name of the renderer
    const char* description;   // Human readable description of the renderer
    void* context;             // Custom context to be passed when requesting rendering
+   // Render the content of the window into the provided context, returning nonzero when content was rendered.
+   // The frame is cleared before rendering, so a renderer having content must draw it on every frame. When no
+   // renderer renders content anymore, one cleared frame is presented: a window without content is black, it
+   // does not retain its last rendered frame.
    int(MSGPIAPI* Render)(VPXRenderContext2D* renderCtx, void* context);
 } AncillaryRendererDef;
 
@@ -307,5 +312,12 @@ typedef struct VPXPluginAPI
 
    // --- Scripting
    void(MSGPIAPI* RunScript)(const char* script);
+
+   // --- Media decoding (see the host independent MediaAPI in MediaPlugin.h)
+   // Create or update a VPXTexture (sRGBA8) from a decoded media frame, for use
+   // e.g. with VPXRenderContext2D::DrawImage. The texture must be destroyed by
+   // the caller using DeleteTexture.
+   // NOT Thread safe: must be called on the API thread, like UpdateTexture.
+   void(MSGPIAPI* UpdateTextureFromFrame)(Media media, MediaFrame frame, VPXTexture* texture);
 
 } VPXPluginAPI;

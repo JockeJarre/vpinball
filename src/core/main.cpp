@@ -68,17 +68,45 @@ void OnSignalHandler(int signum)
    PLOGI.printf("Exiting from signal: %d", signum);
    _exit(-9999);
 }
-#endif
 
-#if defined(__STANDALONE__) && defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
-bool OnAppTerminate()
+#ifdef _WIN32
+#include <io.h>
+#include <iostream>
+
+// The Windows standalone is build as GUI program (no console window when started from the Explorer): started from a terminal, its
+// output (help, conversion results, log) goes there. Streams redirected to a file, a pipe (frontends, capture events) or NUL are kept
+static void AttachParentConsole()
 {
-   if (g_pplayer == nullptr)
-      return false;
-   PLOGI << "Closing from application quit";
-   g_pplayer->SetCloseState(Player::CloseState::CS_CLOSE_APP);
-   return true;
+   const auto isRedirected = [](const DWORD stdHandle)
+   {
+      const HANDLE handle = GetStdHandle(stdHandle);
+      return handle != nullptr && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
+   };
+   const bool outRedirected = isRedirected(STD_OUTPUT_HANDLE);
+   const bool errRedirected = isRedirected(STD_ERROR_HANDLE);
+   if ((outRedirected && errRedirected) || !AttachConsole(ATTACH_PARENT_PROCESS))
+      return;
+   const auto reopen = [](FILE *const stream, const DWORD stdHandle)
+   {
+      FILE *reopened;
+      if (freopen_s(&reopened, "CONOUT$", "w", stream) != 0)
+         return;
+      setvbuf(stream, nullptr, _IONBF, 0); // In order with the log
+      // plog::ConsoleAppender writes to the Win32 handle
+      SetStdHandle(stdHandle, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream))));
+   };
+   if (!outRedirected)
+   {
+      reopen(stdout, STD_OUTPUT_HANDLE);
+      std::cout.clear();
+   }
+   if (!errRedirected)
+   {
+      reopen(stderr, STD_ERROR_HANDLE);
+      std::cerr.clear();
+   }
 }
+#endif
 #endif
 
 
@@ -236,7 +264,7 @@ extern "C" int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, 
       VPApp theApp;
       CommandLineProcessor cmdLine;
       cmdLine.ProcessCommandLine();
-      theApp.InitInstance(dynamic_cast<PlayTableCommand*>(cmdLine.m_command.get()) != nullptr);
+      theApp.InitInstance(dynamic_cast<PlayTableCommand*>(cmdLine.m_command.get()) != nullptr || dynamic_cast<FrontendCommand*>(cmdLine.m_command.get()) != nullptr);
 
       // The video subsystem is initialized lazily when a window is created (see VPX::Window), so
       // headless commands (info, script/POV export, audit, tournament validation) run without a
@@ -280,11 +308,12 @@ extern "C" int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, 
    return retval;
 }
 
-#if defined(__STANDALONE__) && ((defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || defined(__EMSCRIPTEN__))
+#if defined(__STANDALONE__) && ((defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || defined(__EMSCRIPTEN__) || (defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX))
 extern int g_argc;
 extern const char **g_argv;
 int main(int argc, const char** argv) {
 #ifdef _WIN32
+   AttachParentConsole();
    signal(SIGINT, OnSignalHandler);
 #else
    struct sigaction sigIntHandler;
@@ -296,6 +325,26 @@ int main(int argc, const char** argv) {
 
    g_argc = argc;
    g_argv = argv;
+
+#if defined(__APPLE__)
+   static string openedFile;
+   static const char* openedArgs[2];
+   if (argc == 1 && SDL_InitSubSystem(SDL_INIT_VIDEO))
+   {
+      SDL_PumpEvents();
+      SDL_Event e;
+      if (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_DROP_FILE, SDL_EVENT_DROP_FILE) > 0 && e.drop.data != nullptr)
+      {
+         openedFile = e.drop.data;
+         openedArgs[0] = argv[0];
+         openedArgs[1] = openedFile.c_str();
+         g_argc = 2;
+         g_argv = openedArgs;
+      }
+      SDL_QuitSubSystem(SDL_INIT_VIDEO);
+   }
+#endif
+
    return WinMain(NULL, NULL, NULL, 0);
 }
 #endif

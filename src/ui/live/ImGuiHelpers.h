@@ -10,6 +10,13 @@
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h" // ImFontBaked, ImTextCharFromUtf8
 
+// Output raster pixels a UI-space length covers. ImGui lays out in DisplaySize units, but the
+// renderer rasterizes scaled by io.DisplayFramebufferScale (2x on Retina/HiDPI): a length in
+// logical units covers scale-times more device pixels. Texture decode bounds must be requested
+// in output pixels — a logical-unit bound decodes at half resolution on Retina and the image
+// then upscales blurry. Rounds up and never returns 0 (a valid decode bound must be positive).
+inline unsigned int UiToOutputPixels(const float uiSize, const float framebufferScale) { return static_cast<unsigned int>(ImMax(1.f, ceilf(uiSize * framebufferScale))); }
+
 // Ink bounds of a text run, relative to the text origin, as (x0, y0, x1, y1). The bounds
 // union the visible glyphs' boxes with the origin point, so a run without ink is {0,0,0,0}.
 inline ImVec4 TextInkBounds(const char *text, const char *textEnd = nullptr)
@@ -73,6 +80,22 @@ inline bool SquareIconButtonInk(const char *icon, const char *id)
    return pressed;
 }
 
+// Window padding for menu popups (context menus, pickers, dropdown lists, popup dialogs). The
+// editor panes run with WindowPadding 0 and popup windows opened inside them capture that at
+// Begin time, leaving menu items glued to the window edge. Declare before the BeginPopup /
+// BeginPopupContextItem / BeginCombo / BeginPopupModal call; the popup window keeps the padding
+// for its whole content (sub menus included). Sized on the (DPI scaled) frame padding so menus
+// keep the base style's proportions.
+struct MenuPopupPadding
+{
+   MenuPopupPadding()
+   {
+      const ImGuiStyle &style = ImGui::GetStyle();
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.FramePadding.x * 2.5f, style.FramePadding.y * 2.f));
+   }
+   ~MenuPopupPadding() { ImGui::PopStyleVar(); }
+};
+
 // Compact variant of IconButtonInk matching ImGui::SmallButton (no vertical frame padding).
 inline bool SmallIconButtonInk(const char *icon, const char *id)
 {
@@ -93,4 +116,29 @@ inline bool BarIconButtonInk(const char *icon, const char *id)
    const ImVec2 min = ImGui::GetItemRectMin();
    ImGui::GetWindowDrawList()->AddText(ImVec2(min.x + (size.x - (ink.z - ink.x)) * 0.5f - ink.x, min.y + (size.y - (ink.w - ink.y)) * 0.5f - ink.y), ImGui::GetColorU32(ImGuiCol_Text), icon);
    return pressed;
+}
+
+// Letter-spaced text (like the LOADING caption), measured then drawn char by char
+inline float SpacedTextWidth(ImFont *const font, const float fontSize, const char *const text, const float tracking)
+{
+   float width = -tracking;
+   for (const char *c = text; *c; c++)
+      width += font->CalcTextSizeA(fontSize, FLT_MAX, 0.f, c, c + 1).x + tracking;
+   return width;
+}
+
+inline void DrawSpacedText(ImDrawList *const drawList, ImFont *const font, const float fontSize, const ImVec2 &pos, const float tracking, const ImU32 col, const char *const text)
+{
+   ImVec2 pen = pos;
+   for (const char *c = text; *c; c++)
+   {
+      drawList->AddText(font, fontSize, pen, col, c, c + 1);
+      pen.x += font->CalcTextSizeA(fontSize, FLT_MAX, 0.f, c, c + 1).x + tracking;
+   }
+}
+
+// Centered variant of DrawSpacedText
+inline void DrawCenteredSpacedText(ImDrawList *const drawList, ImFont *const font, const float fontSize, const ImVec2 &center, const float tracking, const ImU32 col, const char *const text)
+{
+   DrawSpacedText(drawList, font, fontSize, ImVec2(center.x - SpacedTextWidth(font, fontSize, text, tracking) * 0.5f, center.y), tracking, col, text);
 }

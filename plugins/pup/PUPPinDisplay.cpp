@@ -230,10 +230,15 @@ void PUPPinDisplay::SetSN(int Value)
 
 void PUPPinDisplay::B2SData(const string& tIndex, int Value)
 {
-   const string tmp = tIndex.substr(1);
-   int result;
-   auto ec = std::from_chars(tmp.c_str(), tmp.c_str() + tmp.length(), result).ec;
-   assert(ec == std::errc{});
+   // tIndex is a type character followed by a number ("D12", "W3", ...)
+   int result = 0;
+   const char* const end = tIndex.c_str() + tIndex.length();
+   const auto [ptr, ec] = std::from_chars(tIndex.c_str() + std::min<size_t>(tIndex.length(), 1), end, result);
+   if (tIndex.length() < 2 || ec != std::errc {} || ptr != end || result < 0)
+   {
+      LOGE(std::format("B2SData: invalid index '{}'", tIndex));
+      return;
+   }
 
    m_pupManager.QueueDOFEvent(tIndex[0], result, Value);
 }
@@ -253,7 +258,10 @@ void PUPPinDisplay::Show(int screenNum)
 {
    std::shared_ptr<PUPScreen> pScreen = m_pupManager.GetScreen(screenNum, true);
    if (pScreen)
+   {
       pScreen->SetHidden(false);
+      m_pupManager.RaiseLayer(pScreen.get(), PUPManager::Layer::Window);
+   }
 }
 
 void PUPPinDisplay::Hide(int screenNum)
@@ -406,8 +414,9 @@ void PUPPinDisplay::SetGetGame(const string& value)
 string PUPPinDisplay::GetGetRoot() const
 {
    // The return path is either the default one when not playing or the one actually being played (which may be a per table or a global folder)
+   // Both end with a separator, as PinUP Player's (C:\PinUPSystem\PUPVideos\): scripts append the pack folder to it, like GetRoot & "pack\file.txt"
    if (m_pupManager.GetPath().empty())
-      return PluginStrings::PathToUTF8(m_pupManager.GetRootPath());
+      return m_pupManager.GetRootPath().empty() ? std::string() : PluginStrings::PathToUTF8(m_pupManager.GetRootPath() / ""sv);
    else
       return PluginStrings::PathToUTF8(m_pupManager.GetPath().parent_path() / ""sv);
 }

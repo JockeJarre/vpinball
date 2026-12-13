@@ -471,6 +471,7 @@
 #define IDC_EDGE_FACTOR_UI              454
 #define IDC_REFLECT_ON_BALLS            455
 #define IDC_SHADOWS                     456
+#define IDC_LIGHT_RADIUS 457
 #define IDC_VISIBLE_CHECK               458
 #define IDC_BG_NIGHT_DAY                459
 #define IDC_USE_TABLE_SETTINGS          459
@@ -483,9 +484,7 @@
 #define IDC_CVP_CHKBOX_HELPWITHDWELL    479
 #define IDC_IMPORT_MATERIAL             480
 #define IDC_COLLISION_REDUCTION_FACTOR  481
-#define IDC_START_VP_FILE_DIALOG        493
 #define IDC_BLEND_DISABLE_LIGHTING      494
-#define IDC_START_VP_FILE_DIALOG2       494
 #define IDC_REFLECTION_AMOUNT           495
 #define IDC_BLEND_DISABLE_LIGHTING_FROM_BELOW 496
 #define IDC_REFRACTION_THICKNESS        497
@@ -559,6 +558,7 @@
 #define ID_INSERT_BALL                  677
 #define IDD_PROPBALL_VISUALS            678
 #define IDD_PROPBALL_PHYSICS            679
+#define IDD_PHYSICS_PROFILE_WIZARD      680
 #define IDC_CVP_BUT_CANCEL              701
 #define IDC_CVP_BUT_OK                  702
 #define IDC_CVP_BUT_COL_COMPS           703
@@ -753,6 +753,16 @@
 #define IDC_IMPORT_METERS_RADIO         975
 #define IDC_EXPORT_VPUNITS_RADIO        976
 #define IDC_EXPORT_METERS_RADIO         977
+#define IDC_PPW_TITLE                   978
+#define IDC_PPW_TEXT                    979
+#define IDC_PPW_MODE_LEGACY             980
+#define IDC_PPW_MODE_SWING              981
+#define IDC_PPW_MODE_NONE               982
+#define IDC_PPW_RUBBER_CHECK            983
+#define IDC_PPW_BACK                    984
+#define IDC_PPW_NEXT                    985
+#define IDC_PPW_COPY                    986
+#define IDC_PPW_GATE_CHECK              987
 #define IDC_LAYBACK_EDIT                1040
 #define IDC_OVERWRITE_PHYSICS_COMBO     1043
 #define IDC_PHYSIC_PROFILE_COMBO 1044
@@ -781,7 +791,6 @@
 #define IDC_BALLPLAYFIELD_REFLECTION    1712
 #define IDC_BULBINTENSITYSCALE          1713
 #define IDC_BG_COMBOBOX                 1714
-#define IDB_INPLAYMODE                  1715
 #define IDC_BG_OVERRIDE_COMBO           1715
 #define ID_SHOWAUTOCOMPLETE             4001
 #define ID_SCRIPT_PREFERENCES           4002
@@ -913,9 +922,9 @@
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        680
+#define _APS_NEXT_RESOURCE_VALUE        681
 #define _APS_NEXT_COMMAND_VALUE         4030
-#define _APS_NEXT_CONTROL_VALUE         978
+#define _APS_NEXT_CONTROL_VALUE         988
 #define _APS_NEXT_SYMED_VALUE           191
 #endif
 #endif

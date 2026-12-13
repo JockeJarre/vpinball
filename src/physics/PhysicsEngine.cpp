@@ -35,20 +35,19 @@ PhysicsEngine::PhysicsEngine(PinTable *const table)
    // Collect all hit objects
    const FRect3D tableBounds = table->GetBoundingBox();
    m_hitoctree.SetBounds(FRect(tableBounds.left, tableBounds.right, tableBounds.top, tableBounds.bottom)); // Limit to table bounds as we don't expect to play outside of it
-   m_pendingHitObjects = &m_hitoctree.BeginReset();
-   m_pendingHitObjects->clear();
+   vector<HitObject *> &hitObjects = m_hitoctree.BeginReset();
+   hitObjects.clear();
    for (IEditable *const pe : table->GetParts())
-      if (IHitable *const ph = pe->GetIHitable(); ph)
-         ph->PhysicSetup(this, false);
+      CollectColliders(pe, &hitObjects, false);
 
    AddCabinetBoundingHitShapes(table);
-   for (HitObject *const pho : *m_pendingHitObjects)
+   hitObjects.insert(hitObjects.end(), m_cabinetHitObjects.begin(), m_cabinetHitObjects.end());
+   for (HitObject *const pho : hitObjects)
       RegisterHitObject(pho);
 
    PLOGI << "Initializing octree"; // For profiling
    m_hitoctree.EndReset();
    m_hitoctree.Finalize();
-   m_pendingHitObjects = nullptr;
    #if !defined(NDEBUG) && defined(PRINT_DEBUG_COLLISION_TREE)
       m_hitoctree.DumpTree(0);
    #endif
@@ -84,30 +83,27 @@ PhysicsEngine::~PhysicsEngine()
 {
    delete m_UIQuadTtree;
 
-   if (m_pendingHitObjects)
-      ReleaseVHO(*m_pendingHitObjects, false);
+   // The contributed hit objects are released by their parts' PhysicRelease (balls untrack their member-owned HitBall)
+   ReleaseVHO(m_hitoctree_dynamic.GetHitObjects(), false);
    ReleaseVHO(m_hitoctree.GetHitObjects(), false);
+   for (HitObject *const ho : m_cabinetHitObjects)
+      delete ho;
 
    if (g_pplayer)
       g_pplayer->m_pluginAPI.ReleaseMsgID(m_onUpdatePhysicsMsgId);
-
-   // We should release objects from the dynamic tree except HitBall (but there are only HitBall...)
 }
 
 void PhysicsEngine::ReleaseVHO(const vector<HitObject *> &vho, bool isUI)
 {
+   // Collect the contributing editables first: PhysicRelease deletes their hit objects, so the
+   // references in vho can not be dereferenced anymore once an editable has been released
    vector<IEditable *> editables;
-   for (size_t i = 0; i < vho.size(); i++)
-   {
-      if (FindIndexOf(editables, vho[i]->m_editable) == -1)
-      {
-         editables.push_back(vho[i]->m_editable);
-         if (auto ph = vho[i]->m_editable->GetIHitable(); ph)
-            ph->PhysicRelease(this, isUI);
-      }
-      if (vho[i]->GetType() != eBall) // As balls own their HitBall hit object
-         delete vho[i];
-   }
+   for (HitObject *const ho : vho)
+      if (ho != nullptr && FindIndexOf(editables, ho->m_editable) == -1)
+         editables.push_back(ho->m_editable);
+   for (IEditable *const editable : editables)
+      if (auto ph = editable->GetIHitable(); ph)
+         ph->PhysicRelease(this, isUI);
 }
 
 void PhysicsEngine::SetGravity(float slopeDeg, float strength)
@@ -183,19 +179,13 @@ void PhysicsEngine::AddStaticColliders(IEditable *editable)
 
 void PhysicsEngine::ReleaseStaticColliders(IEditable *editable)
 {
-   editable->GetIHitable()->PhysicRelease(this, false); // Balls remove their HitBall from the dynamic quadtree through RemoveCollider
+   IHitable *const ph = editable->GetIHitable();
+   // Unregister the part's colliders (flippers, plungers, movers) while they are still alive
+   for (HitObject *const ho : ph->GetHitObjects(false))
+      UnregisterHitObject(ho);
    vector<HitObject *> &vho = m_hitoctree.BeginReset();
-   std::erase_if(vho,
-      [this, editable](HitObject *ho)
-      {
-         if (ho->m_editable == editable)
-         {
-            UnregisterHitObject(ho);
-            delete ho;
-            return true;
-         }
-         return false;
-      });
+   std::erase_if(vho, [editable](HitObject *ho) { return ho->m_editable == editable; });
+   ph->PhysicRelease(this, false); // Deletes the colliders contributed by the part (balls remove their HitBall from the dynamic quadtree through RemoveCollider)
 }
 
 void PhysicsEngine::RegisterHitObject(HitObject *hitObject)
@@ -230,21 +220,15 @@ void PhysicsEngine::FlushStaticQuadTree()
 void PhysicsEngine::AddCollider(HitObject *collider, const bool isUI)
 {
    assert(collider->m_editable != nullptr);
+   // Only balls route through here: all the other colliders are owned by their contributing part (see IHitable::AddHitObject)
+   assert(!isUI && (collider->GetType() == eBall));
    collider->SetPhysics(this); // Also its mover
    collider->CalcHitBBox();
-   if (!isUI && (collider->GetType() == eBall))
-   {
-      HitBall *const hitBall = static_cast<HitBall *>(collider);
-      m_vmover.push_back(&hitBall->m_mover); // balls are always added separately to this list!
-      m_vballs.push_back(hitBall);
-      m_hitoctree_dynamic.Insert(collider);
-   }
-   else
-   {
-      assert(m_pendingHitObjects != nullptr);
-      m_pendingHitObjects->push_back(collider);
-      //assert(collider->m_hitBBox.left >= -100000); // Invalid bound
-   }
+   HitBall *const hitBall = static_cast<HitBall *>(collider);
+   m_vmover.push_back(&hitBall->m_mover); // balls are always added separately to this list!
+   m_vballs.push_back(hitBall);
+   m_hitoctree_dynamic.Insert(collider);
+   //assert(collider->m_hitBBox.left >= -100000); // Invalid bound
 }
 
 void PhysicsEngine::RemoveCollider(HitObject * collider, const bool isUI)
@@ -260,30 +244,52 @@ void PhysicsEngine::RemoveCollider(HitObject * collider, const bool isUI)
 
 void PhysicsEngine::CollectColliders(IEditable *editable, vector<HitObject *> *hitObjects, bool isUI)
 {
-   assert(m_pendingHitObjects == nullptr);
-   m_pendingHitObjects = hitObjects;
    if (auto ph = editable->GetIHitable(); ph)
+   {
       ph->PhysicSetup(this, isUI);
-   m_pendingHitObjects = nullptr;
+      for (HitObject *const ho : ph->GetHitObjects(isUI))
+         // Balls register their HitBall with the dynamic quadtree & movers themselves (see PhysicsEngine::AddCollider):
+         // only UI picking collects it as a static collider
+         if (isUI || (ho->GetType() != eBall))
+            hitObjects->push_back(ho);
+   }
 }
 
 void PhysicsEngine::AddCabinetBoundingHitShapes(PinTable *const table)
 {
    // TODO these are the only colliders that are added without an associated editable. We could enforce one here to guarantee m_editable != nullptr and simplify the code
-   
-   // simple outer borders:
-   AddCollider(new LineSeg(table, Vertex2D(table->m_right, table->m_top), Vertex2D(table->m_right, table->m_bottom), 0.f, table->m_glassTopHeight), false);
-   AddCollider(new LineSeg(table, Vertex2D(table->m_left, table->m_bottom), Vertex2D(table->m_left, table->m_top), 0.f, table->m_glassBottomHeight), false);
-   AddCollider(new LineSeg(table, Vertex2D(table->m_right, table->m_bottom), Vertex2D(table->m_left, table->m_bottom), 0.f, table->m_glassBottomHeight),  false);
-   AddCollider(new LineSeg(table, Vertex2D(table->m_left, table->m_top), Vertex2D(table->m_right, table->m_top), 0.f, table->m_glassTopHeight), false);
 
-   // glass:
-   Vertex3Ds * const rgv3D = new Vertex3Ds[4];
-   rgv3D[0] = Vertex3Ds(table->m_left, table->m_top, table->m_glassTopHeight);
-   rgv3D[1] = Vertex3Ds(table->m_right, table->m_top, table->m_glassTopHeight);
-   rgv3D[2] = Vertex3Ds(table->m_right, table->m_bottom, table->m_glassBottomHeight);
-   rgv3D[3] = Vertex3Ds(table->m_left, table->m_bottom, table->m_glassBottomHeight);
-   AddCollider(new Hit3DPoly(table, rgv3D, 4), false);
+   // simple outer borders: the side walls must follow the (possibly sloped) glass, so each is a
+   // rectangular segment up to the lowest glass height, completed by a triangle wedge sealing the
+   // gap up to the glass on its high end when the glass is sloped
+   const auto addBound = [this](HitObject *const ho)
+   {
+      ho->SetPhysics(this);
+      ho->CalcHitBBox();
+      m_cabinetHitObjects.push_back(ho);
+   };
+   const float lowGlass = min(table->m_glassTopHeight, table->m_glassBottomHeight);
+   addBound(new LineSeg(table, Vertex2D(table->m_right, table->m_top), Vertex2D(table->m_right, table->m_bottom), 0.f, lowGlass));
+   addBound(new LineSeg(table, Vertex2D(table->m_left, table->m_bottom), Vertex2D(table->m_left, table->m_top), 0.f, lowGlass));
+   addBound(new LineSeg(table, Vertex2D(table->m_right, table->m_bottom), Vertex2D(table->m_left, table->m_bottom), 0.f, table->m_glassBottomHeight));
+   addBound(new LineSeg(table, Vertex2D(table->m_left, table->m_top), Vertex2D(table->m_right, table->m_top), 0.f, table->m_glassTopHeight));
+   if (table->m_glassTopHeight != table->m_glassBottomHeight)
+   {
+      const float hiEndY = (table->m_glassTopHeight > table->m_glassBottomHeight) ? table->m_top : table->m_bottom;
+      const float hiGlass = max(table->m_glassTopHeight, table->m_glassBottomHeight);
+      for (const float x : { table->m_left, table->m_right })
+      {
+         const Vertex3Ds lowTop(x, table->m_top, lowGlass), lowBottom(x, table->m_bottom, lowGlass), high(x, hiEndY, hiGlass);
+         Vertex3Ds rgv3D[3] = { lowTop, lowBottom, high };
+         if (x == table->m_left)
+            std::swap(rgv3D[1], rgv3D[2]); // HitTriangle is single-sided: face the playfield like the segments do
+         HitTriangle *const wedge = new HitTriangle(table, rgv3D, m_physicProfile);
+         if (wedge->IsDegenerate())
+            delete wedge;
+         else
+            addBound(wedge);
+      }
+   }
 
    /*
    // playfield:
@@ -297,7 +303,7 @@ void PhysicsEngine::AddCabinetBoundingHitShapes(PinTable *const table)
    ph3dpoly->m_elasticity = table->m_overridePhysics ? table->m_fOverrideElasticity : table->m_elasticity;
    ph3dpoly->m_elasticityFalloff = table->m_overridePhysics ? table->m_fOverrideElasticityFalloff : table->m_elasticityFalloff;
    ph3dpoly->m_scatter = ANGTORAD(table->m_overridePhysics ? table->m_fOverrideScatterAngle : table->m_scatter);
-   AddCollider(ph3dpoly, false);
+   addBound(ph3dpoly);
    */
 
    // playfield:
@@ -311,7 +317,8 @@ void PhysicsEngine::AddCabinetBoundingHitShapes(PinTable *const table)
    // glass:
    Vertex3Ds glassNormal(0, table->m_bottom - table->m_top, table->m_glassBottomHeight - table->m_glassTopHeight);
    glassNormal.Normalize();
-   m_hitTopGlass = HitPlane(table, Vertex3Ds(0, glassNormal.z, -glassNormal.y), -table->m_glassTopHeight);
+   const Vertex3Ds glassN(0, glassNormal.z, -glassNormal.y);
+   m_hitTopGlass = HitPlane(table, glassN, glassN.Dot(Vertex3Ds(0, table->m_top, table->m_glassTopHeight)));
    m_hitTopGlass.SetPhysics(this); // copy assignment above does not preserve it
    m_hitTopGlass.m_elasticity = 0.2f;
 }
@@ -336,10 +343,7 @@ AsyncDynamicQuadTree *PhysicsEngine::GetUIQuadTree()
    return m_UIQuadTtree;
 }
 
-vector<HitObject *> PhysicsEngine::GetUIHitObjects(IEditable *editable)
-{
-   return GetUIQuadTree()->GetHitObjects(editable);
-}
+const vector<HitObject *> &PhysicsEngine::GetUIHitObjects(IEditable *editable) { return GetUIQuadTree()->GetHitObjects(editable); }
 
 void PhysicsEngine::RayCast(const Vertex3Ds &source, const Vertex3Ds &target, const bool uiCast, vector<HitTestResult> &vhoHit)
 {
@@ -390,12 +394,12 @@ void PhysicsEngine::ResetPerFrameStats()
 
 void PhysicsEngine::OnFinishFrame()
 {
-   m_lastFlipTime = usec();
+   m_lastFlipTime = SDL_GetTicksNS() / 1000;
 }
 
 void PhysicsEngine::StartPhysics()
 {
-   m_startTime_usec = usec();
+   m_startTime_usec = SDL_GetTicksNS() / 1000;
    m_curPhysicsFrameTime = m_startTime_usec;
    m_nextPhysicsFrameTime = m_curPhysicsFrameTime + PHYSICS_STEPTIME;
    m_physicsStarted = true;
@@ -496,7 +500,7 @@ void PhysicsEngine::UpdatePhysics(uint64_t targetTimeUs)
       m_time_msec = (uint32_t)((m_curPhysicsFrameTime - m_startTime_usec) / 1000); // Get time in milliseconds for timers
       if (g_pplayer)
       {
-         g_pplayer->m_timeUpdateTimeStamp = usec();
+         g_pplayer->m_timeUpdateTimeStamp = SDL_GetTicksNS() / 1000;
          g_pplayer->m_time_sec = m_time_sec;
          g_pplayer->m_time_msec = m_time_msec;
       }
@@ -525,7 +529,7 @@ void PhysicsEngine::UpdatePhysics(uint64_t targetTimeUs)
       #if !defined(ENABLE_BGFX)
       if (g_pplayer && g_pplayer->m_minphyslooptime > 0)
       {
-         const uint64_t basetime = usec();
+         const uint64_t basetime = SDL_GetTicksNS() / 1000;
          const uint64_t targettime = ((uint64_t)g_pplayer->m_minphyslooptime * m_phys_iterations) + m_lastFlipTime;
          // If we're 3/4 of the way through the loop, fire a "controller sync" timer (timers with an interval set to -2) event so VPM can react to input.
          if (m_phys_iterations == 750 / ((int)g_pplayer->m_fps + 1))
@@ -543,7 +547,7 @@ void PhysicsEngine::UpdatePhysics(uint64_t targetTimeUs)
       // Anti hung mechanism
       if (g_pplayer && g_pplayer->m_playMode != Player::PlayMode::CaptureAttract)
       {
-         const uint64_t cur_time_usec = usec()
+         const uint64_t cur_time_usec = SDL_GetTicksNS() / 1000
             - delta_frame; //!! one could also do this directly in the while loop condition instead (so that the while loop will really match with the current time), but that leads to some stuttering on some heavy frames
 
          // hung in the physics loop over 200 milliseconds or the number of physics iterations to catch up on is high (i.e. very low/unplayable FPS)
@@ -628,6 +632,7 @@ void PhysicsEngine::PhysicsSimulateCycle(float dtime) // move physics forward to
    // PLOGD << "Cycle " << dtime;
 
    int StaticCnts = STATICCNTS; // maximum number of static counts
+   int stalledSteps = 0; // consecutive steps that did not change dtime (progress guard below)
    // it's okay to have this code outside of the inner loop, as the ball hitrects already include the maximum distance they can travel in that timespan
    m_hitoctree_dynamic.Update();
 
@@ -738,6 +743,21 @@ void PhysicsEngine::PhysicsSimulateCycle(float dtime) // move physics forward to
       // now update displacements to collide-contact or end of physics frame
       // !!!!! 2) move objects to hittime
 
+      // Progress guard: the static count above only bounds runs of tiny ball events. A step below half an ulp of dtime does not
+      // change it (dtime -= hittime), so a source repeating such times (e.g. a flipper stop) would spin here forever. After
+      // STATICCNTS stalled steps in a row, force STATICTIME steps (the ball event clamp), capped at dtime
+      if (dtime - hittime != dtime)
+         stalledSteps = 0;
+      else if (++stalledSteps > STATICCNTS)
+      {
+         if (!m_cycleGuardReported)
+         {
+            m_cycleGuardReported = true;
+            PLOGE << "Physics cycle not progressing (step " << hittime << " of " << dtime << "), forcing minimum steps";
+         }
+         hittime = min(dtime, STATICTIME);
+      }
+
       if (hittime > STATICTIME) StaticCnts = STATICCNTS; // allow more zeros next round
 
       for (size_t i = 0; i < m_vmover.size(); i++)
@@ -841,7 +861,9 @@ void PhysicsEngine::PhysicsSimulateCycle(float dtime) // move physics forward to
       m_contacts.clear();
 
       #ifdef C_BALL_SPIN_HACK
-         // hacky killing of ball spin on resting balls (very low and very high spinning)
+         // hacky killing of ball spin on resting balls (very low and very high spinning). V10_8 only: the V10_9 contact
+         // friction bleeds the spin of resting balls (this quench stopped a pinned ball's spin ~10x faster)
+         if (m_physicProfile == PhysicProfile::V10_8)
          for (HitBall *const hitBall : m_vballs)
          {
             if (hitBall->m_coll.m_hitdistance >= (float)PHYS_TOUCH)
@@ -936,7 +958,14 @@ void PhysicsEngine::OnBallWallHit(const HitBall& ball, const Vertex3Ds& hitNorma
       plunger->OnBallWallHit(ball, hitNormal, impactSpeed);
 }
 
-Vertex2D PhysicsEngine::GetCabinetAcceleration() const { return g_pplayer ? g_pplayer->m_pininput.m_nudgeHandler->GetCabinetAcceleration() : Vertex2D(0.f, 0.f); }
+Vertex2D PhysicsEngine::GetCabinetAcceleration() const { return g_pplayer ? g_pplayer->m_pininput.m_nudgeHandler->GetCabinetAcceleration() : m_cabinetAcceleration; }
+
+Vertex3Ds PhysicsEngine::GetFrameAcceleration() const
+{
+   const float slope = ANGTORAD(m_table->GetPlayfieldSlope()); // nudge acceleration is in the horizontal cabinet plane, reference frame is the playfield
+   const Vertex2D a = GetCabinetAcceleration();
+   return Vertex3Ds(-MS2TOVPUVPT2(a.x), -MS2TOVPUVPT2(a.y) * cosf(slope), -MS2TOVPUVPT2(a.y) * sinf(slope));
+}
 
 BallControl *PhysicsEngine::GetBallControl() const { return (g_pplayer && g_pplayer->m_liveUI) ? &g_pplayer->m_liveUI->m_ballControl : nullptr; }
 

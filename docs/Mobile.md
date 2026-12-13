@@ -37,9 +37,9 @@ The app comes with an example table so you can try it right away.
 
 ## Getting the app
 
-**iPhone and iPad:** install *Visual Pinball* from the [App Store](https://apps.apple.com/us/app/visual-pinball/id6547859926). Needs iOS 26 or later.
+**iPhone and iPad:** install *Visual Pinball* from the [App Store](https://apps.apple.com/us/app/visual-pinball/id6547859926). Needs iOS 26.6 or later.
 
-**Android:** install *Visual Pinball* from [Google Play](https://play.google.com/store/apps/details?id=org.vpinball.vpinball_bgfx), or install an APK. Needs a 64-bit device running Android 13 or later. Google Play may warn you when installing an APK from another source.
+**Android:** install *Visual Pinball* from [Google Play](https://play.google.com/store/apps/details?id=org.vpinball.vpinball_bgfx), or install an APK. Needs a 64-bit device running Android 14 or later. Google Play may warn you when installing an APK from another source.
 
 **Meta Quest:** the Quest version is installed by sideloading. See [Meta Quest](#meta-quest) below.
 
@@ -72,16 +72,18 @@ The screen is divided into invisible areas. Touching an area presses that button
 
 | Area | What it does |
 |---|---|
-| Top left | Insert a coin |
-| Top right | Open the [in-game menu](#the-in-game-menu) |
-| Upper left / upper right | Left / right magna-save |
-| Middle left / middle right | Nudge the table left / right |
+| Top strip, left quarter | Insert a coin |
+| Top strip, second quarter | Extra ball (the buy-in button of modern machines) |
+| Top strip, right half | Open the [in-game menu](#the-in-game-menu) |
+| Upper half, left / right | Nudge the table left / right |
 | Lower left / lower right | Left / right flipper |
 | Lower middle | Nudge the table forward |
+| Below the flippers, left / right | Left / right magna-save |
+| Bottom middle | Lockbar button (the fire button of modern machines) |
 | Bottom left | Start a game |
 | Bottom right | Plunger. Hold to pull back, let go to launch |
 
-The first few times you start a table, a message reminds you where the areas are. You can also draw them on screen while playing: open the in-game menu and choose **Enable Touch Overlay**.
+The first few times you start a table, the areas are shown on screen for a few seconds, with their names. To show them all the time, open the in-game menu and choose **Enable Touch Overlay**. The areas light up while you touch them.
 
 Nudging is done with the touch areas or a game controller; the phone's motion sensors are not used. Flippers, bumpers and slingshots give haptic feedback on iPhone, Android phones and Quest controllers. The strength can be changed in **Input Settings** in the in-game menu.
 
@@ -205,7 +207,9 @@ The page also lets you download, rename, move and delete files, create folders, 
 
 Tables you have played recently and tables you have marked as favorites get their own rows at the top of the list. The **...** button changes the size of the grid and the sort order, and the search button finds a table by name.
 
-Press and hold a table for its menu. From there you can add it to your favorites, rename it, give it a picture, share it as a `.vpxz` file, reset its settings or delete it.
+Press and hold a table for its menu. From there you can add it to your favorites, rename it, give it a picture, view its script, share it as a `.vpxz` file, reset its picture, cache or settings, or delete it.
+
+**Reset Cache** removes the files the app prepared for the table the first time it ran, such as compressed textures. They are rebuilt the next time you start the table, which then takes a little longer. Try it if a table looks wrong after it was updated.
 
 <p align="center">
 <img src="img/mobile/table-menu.webp" width="220">

@@ -106,6 +106,7 @@ void SpinnerUIPart::UpdatePropertyPane(PropertyPane& props)
          m_part, "Rotation"s, //
          [](const Spinner* spinner) { return spinner->m_d.m_rotation; }, //
          [](Spinner* spinner, float v) { spinner->m_d.m_rotation = v; }, PropertyPane::Unit::Degree, 1);
+      // Spinner angle limits are stored in degrees
       props.InputFloat<Spinner>(
          m_part, "Angle Max"s, //
          [](const Spinner* spinner) { return spinner->m_d.m_angleMax; }, //
@@ -120,7 +121,7 @@ void SpinnerUIPart::UpdatePropertyPane(PropertyPane& props)
    if (props.BeginSection("Physics"s))
    {
       props.InputFloat<Spinner>(
-         m_part, "Elasticy"s, //
+         m_part, "Elasticity"s, //
          [](const Spinner* spinner) { return spinner->m_d.m_elasticity; }, //
          [](Spinner* spinner, float v) { spinner->m_d.m_elasticity = v; }, PropertyPane::Unit::None, 2);
       props.InputFloat<Spinner>(

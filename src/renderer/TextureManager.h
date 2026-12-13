@@ -21,23 +21,26 @@ class TextureCompressor;
 class TextureManager final
 {
 public:
-   TextureManager(RenderDevice& rd) : m_rd(rd)
-   { }
+   TextureManager(RenderDevice& rd);
+   ~TextureManager();
 
-   ~TextureManager()
-   {
-      UnloadAll();
-   }
+   // Called by the texture destructors. Entries are keyed by a hash unique to each texture object: a destroyed texture's entry is never used
+   // again, but would keep its GPU memory and a dangling 'tex' (e.g. the images of a table released by an in-place table switch, or part
+   // textures never unloaded). Thread safe: the entries are dropped by the next LoadTexture or GetUsedTextures
+   static void OnTextureDestroyed(uint64_t liveHash);
 
    void AddPlaceHolder(ITexManCacheable* memtex);
    void AddPendingUpload(ITexManCacheable* memtex, std::shared_ptr<const BaseTexture> bitmap = nullptr);
    // Sampler of a texture, created on first use. markUsed is false for uploads not caused by a draw (see GetUsedTextures)
    std::shared_ptr<Sampler> LoadTexture(ITexManCacheable* const memtex, const bool force_linear_rgb, const bool markUsed = true);
+   // For the UI's font texture, never evicted nor degraded. ImGui asks for it only when it changes, so it looks unused to the LRU eviction,
+   // and it updates it in place, which a downsized or fallback texture rejects (different size): the text would stay scrambled
+   std::shared_ptr<Sampler> LoadPinnedTexture(ITexManCacheable* const memtex);
    void SetDirty(ITexManCacheable* memtex);
    void UnloadTexture(ITexManCacheable* memtex);
    void UnloadAll();
 
-   vector<ITexManCacheable*> GetUsedTextures() const; // Textures used since the player started (not only uploaded)
+   vector<ITexManCacheable*> GetUsedTextures(); // Textures used since the player started (not only uploaded)
 
    // Max texture dimension of the loaded images (0 for no limit), applied by all loads (see LoadBitmapCC)
    void SetMaxTexDimension(const unsigned int maxTexDimension) { m_maxTexDimension = maxTexDimension; }
@@ -83,6 +86,7 @@ private:
       size_t gpuBytes[VARIANT_COUNT] = { 0, 0 }; // Estimated resident bytes of each variant
       size_t fullBytes[VARIANT_COUNT] = { 0, 0 }; // Estimated bytes at full size of a variant uploaded downsized or as fallback, 0 if not degraded
       uint32_t upgradeRetryFrame = 0; // Frame index before which a degraded variant is not retried at full size
+      bool pinned = false; // Never evicted nor degraded, see LoadPinnedTexture
    };
    RenderDevice& m_rd;
    std::atomic<unsigned int> m_maxTexDimension = 0;
@@ -93,6 +97,13 @@ private:
    // Held for whole calls: code run under it (sampler creation, bitmap decode) must not call back into the manager.
    mutable std::mutex m_mapMutex;
    ankerl::unordered_dense::map<uint64_t, MapEntry> m_map;
+
+   // Hashes of the textures destroyed since the last purge. Own lock, as a texture may be destroyed with m_mapMutex held (a pending upload
+   // dropped with its entry): lock order m_mapMutex, then m_destroyedMutex
+   void PurgeDestroyed(); // m_mapMutex held
+   std::mutex m_destroyedMutex;
+   vector<uint64_t> m_destroyed;
+   std::atomic<bool> m_hasDestroyed = false;
    typedef ankerl::unordered_dense::map<uint64_t, MapEntry>::iterator Iter;
    typedef ankerl::unordered_dense::map<uint64_t, MapEntry>::const_iterator CIter;
 
@@ -135,7 +146,7 @@ private:
    std::deque<std::pair<uint32_t, int64_t>> m_pendingFree; // Evicted bytes not yet freed by the driver (frame, bytes)
    unsigned int m_pressureNotifId = 0;
    unsigned int m_downsizeNotifId = 0;
-   uint32_t m_pressureNotifCooldown = 0;
+   uint64_t m_pressureNotifCooldown = 0;
 
 #pragma endregion
 #endif

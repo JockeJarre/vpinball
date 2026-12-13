@@ -29,6 +29,9 @@ void BallControl::SetMode(bool ballControl, bool throwBalls)
 
 void BallControl::SetMode(Mode mode)
 {
+   // Never on a locked table (like the debugger): moving or throwing balls by hand would go unnoticed in a tournament game
+   if (g_pplayer && g_pplayer->m_ptable && g_pplayer->m_ptable->IsLocked())
+      mode = Mode::Disabled;
    if (m_mode == mode)
       return;
    EndBallDrag();
@@ -48,6 +51,10 @@ void BallControl::Update(const int width, const int height)
 {
    using enum Mode;
    const Player *const player = g_pplayer;
+   // Ball control is not supported in VR (it is mouse driven, and would otherwise spuriously
+   // trigger from the VR controller pointer feeding the main context's mouse state)
+   if (player->IsVR())
+      return;
    const bool leftFlipperPressed = player->m_pininput.IsPressed(player->m_pininput.GetLeftFlipperActionId());
    const bool leftFlipperJustPressed = leftFlipperPressed && !m_prevLeftFlipperPressed;
    m_prevLeftFlipperPressed = leftFlipperPressed;

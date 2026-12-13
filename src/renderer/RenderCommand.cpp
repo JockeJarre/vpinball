@@ -120,7 +120,35 @@ void RenderCommand::Execute(const int nInstances, const bool log)
    case RC_DRAW_MESH:
    case RC_DRAW_TRANSIENT:
    {
+#if defined(ENABLE_BGFX)
+      // BGFX drops zero-sized submissions before replaying their uniforms, and failed transient uploads produce no submission at all.
+      // Skip them before Shader::Begin so the uniform cache only accounts uniforms attached to actual submissions.
+      if ((m_command == RC_DRAW_MESH || m_command == RC_DRAW_TRANSIENT) && m_indicesCount == 0)
+         break;
+      if (m_command == RC_DRAW_TRANSIENT)
+      {
+         if (m_uiGeo->upload == UIListGeometry::Upload::None)
+         {
+            // First draw command of the list this frame: upload the snapshot once for all its commands
+            if (bgfx::allocTransientBuffers(&m_uiGeo->tvb, *m_rd->m_pVertexImGuiDeclaration, m_uiGeo->numVertices, &m_uiGeo->tib, m_uiGeo->numIndices, true))
+            {
+               m_uiGeo->upload = UIListGeometry::Upload::Transient;
+               memcpy(m_uiGeo->tvb.data, m_uiGeo->vtx.data(), m_uiGeo->vtx.size());
+               memcpy(m_uiGeo->tib.data, m_uiGeo->idx.data(), m_uiGeo->idx.size());
+            }
+            else
+               m_uiGeo->upload = UIListGeometry::Upload::Failed;
+         }
+         if (m_uiGeo->upload != UIListGeometry::Upload::Transient)
+            break;
+      }
+#endif
+
       m_renderState.Apply(m_rd);
+#if defined(ENABLE_DX9)
+      if (m_renderState.GetRenderState(RenderState::CLIPPLANEENABLE) == RenderState::RS_TRUE)
+         CHECKD3D(m_rd->GetCoreDevice()->SetClipPlane(0, &m_clipPlane.x));
+#endif
       m_shaderState->SetInt(ShaderUniform::layer, RenderTarget::GetCurrentRenderLayer() < 0 ? 0 : RenderTarget::GetCurrentRenderLayer());
       m_shader->m_state->CopyTo(false, m_shaderState);
       m_shader->Begin();
@@ -338,47 +366,8 @@ void RenderCommand::Execute(const int nInstances, const bool log)
       {
          assert(m_primitiveType == RenderDevice::TRIANGLELIST); // LiveUI only emits triangle lists
          m_rd->m_curDrawnTriangles += m_indicesCount / 3;
-         if (m_uiGeo->upload == UIListGeometry::Upload::None)
-         {
-            // First draw command of the list this frame: upload the snapshot once for all its commands. The transient arena is only
-            // used if 64 KiB stay free (512 quads in the largest, PNT, format) for the textured quads (RC_DRAW_QUAD_*,
-            // RenderTarget::CopyTo), which allocate from it without checking for room
-            constexpr uint32_t reserveBytes = 64 * 1024;
-            const uint32_t reserveVertices = reserveBytes / m_rd->m_pVertexImGuiDeclaration->getStride();
-            const uint32_t numVerticesWithReserve = m_uiGeo->numVertices + reserveVertices;
-            if (bgfx::getAvailTransientVertexBuffer(numVerticesWithReserve, *m_rd->m_pVertexImGuiDeclaration) >= numVerticesWithReserve
-               && bgfx::getAvailTransientIndexBuffer(m_uiGeo->numIndices, true) >= m_uiGeo->numIndices)
-            { // Fast path: copy the geometry snapshot straight into BGFX's per-frame transient arena
-               m_uiGeo->upload = UIListGeometry::Upload::Transient;
-               bgfx::allocTransientVertexBuffer(&m_uiGeo->tvb, m_uiGeo->numVertices, *m_rd->m_pVertexImGuiDeclaration);
-               memcpy(m_uiGeo->tvb.data, m_uiGeo->vtx.data(), m_uiGeo->vtx.size());
-               bgfx::allocTransientIndexBuffer(&m_uiGeo->tib, m_uiGeo->numIndices, true);
-               memcpy(m_uiGeo->tib.data, m_uiGeo->idx.data(), m_uiGeo->idx.size());
-            }
-            else
-            { // Fallback: the list's persistent dynamic buffers
-               m_uiGeo->upload = UIListGeometry::Upload::Dynamic;
-               uint8_t* vdata;
-               m_mb->m_vb->Lock(vdata, 0, static_cast<unsigned int>(m_uiGeo->vtx.size()));
-               memcpy(vdata, m_uiGeo->vtx.data(), m_uiGeo->vtx.size());
-               m_mb->m_vb->Unlock();
-               uint8_t* idata;
-               m_mb->m_ib->Lock(idata, 0, static_cast<unsigned int>(m_uiGeo->idx.size()));
-               memcpy(idata, m_uiGeo->idx.data(), m_uiGeo->idx.size());
-               m_mb->m_ib->Unlock();
-            }
-         }
-         if (m_uiGeo->upload == UIListGeometry::Upload::Transient)
-         {
-            bgfx::setVertexBuffer(0, &m_uiGeo->tvb);
-            bgfx::setIndexBuffer(&m_uiGeo->tib, m_startIndex, m_indicesCount);
-         }
-         else
-         {
-            m_mb->bind(); // Flushes the pending uploads
-            bgfx::setVertexBuffer(0, m_mb->m_vb->GetDynamicBuffer());
-            bgfx::setIndexBuffer(m_mb->m_ib->GetDynamicBuffer(), m_mb->m_ib->GetIndexOffset() + m_startIndex, m_indicesCount);
-         }
+         bgfx::setVertexBuffer(0, &m_uiGeo->tvb);
+         bgfx::setIndexBuffer(&m_uiGeo->tib, m_startIndex, m_indicesCount);
          bgfx::setInstanceCount(nInstances);
          bgfx::setState(m_rd->m_bgfxState);
          m_rd->ApplyScissor();
@@ -442,6 +431,9 @@ void RenderCommand::SetDrawMesh(
    m_startIndex = startIndex;
    m_indicesCount = indexCount;
    m_rd->CopyRenderStates(true, m_renderState);
+#if defined(ENABLE_DX9)
+   m_clipPlane = m_rd->GetRecordedClipPlane();
+#endif
    m_depth = depth;
    m_isTransparent = isTransparent;
    m_shader = shader;
@@ -453,16 +445,18 @@ void RenderCommand::SetDrawMesh(
 }
 
 #if defined(ENABLE_BGFX)
-void RenderCommand::SetDrawTransientMesh(Shader* shader, std::shared_ptr<UIListGeometry> geo, std::shared_ptr<MeshBuffer> mb, const RenderDevice::PrimitiveTypes type,
+void RenderCommand::SetDrawTransientMesh(Shader* shader, std::shared_ptr<UIListGeometry> geo, const RenderDevice::PrimitiveTypes type,
    const uint32_t startIndex, const uint32_t indexCount, const bool isTransparent, const float depth)
 {
    m_command = Command::RC_DRAW_TRANSIENT;
    m_uiGeo = std::move(geo);
-   m_mb = std::move(mb);
    m_primitiveType = type;
    m_startIndex = startIndex;
    m_indicesCount = indexCount;
    m_rd->CopyRenderStates(true, m_renderState);
+#if defined(ENABLE_DX9)
+   m_clipPlane = m_rd->GetRecordedClipPlane();
+#endif
    m_depth = depth;
    m_isTransparent = isTransparent;
    m_shader = shader;
@@ -479,6 +473,9 @@ void RenderCommand::SetDrawTexturedQuad(Shader* shader, const Vertex3D_TexelOnly
    m_command = Command::RC_DRAW_QUAD_PT;
    memcpy(m_vertices, vertices, 4 * sizeof(Vertex3D_TexelOnly));
    m_rd->CopyRenderStates(true, m_renderState);
+#if defined(ENABLE_DX9)
+   m_clipPlane = m_rd->GetRecordedClipPlane();
+#endif
    m_depth = depth;
    m_isTransparent = isTransparent;
    m_shader = shader;
@@ -494,6 +491,9 @@ void RenderCommand::SetDrawTexturedQuad(Shader* shader, const Vertex3D_NoTex2* v
    m_command = Command::RC_DRAW_QUAD_PNT;
    memcpy(m_vertices, vertices, 4 * sizeof(Vertex3D_NoTex2));
    m_rd->CopyRenderStates(true, m_renderState);
+#if defined(ENABLE_DX9)
+   m_clipPlane = m_rd->GetRecordedClipPlane();
+#endif
    m_depth = depth;
    m_isTransparent = isTransparent;
    m_shader = shader;

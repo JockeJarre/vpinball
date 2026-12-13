@@ -116,17 +116,17 @@ void Flasher::PhysicSetup(PhysicsEngine* physics, const bool isUI)
          return;
 
       const int cvertex = (int)vvertex.size();
-      Vertex3Ds *const rgv3d = new Vertex3Ds[cvertex];
-      
+      vector<Vertex3Ds> rgv3d(cvertex);
+
       assert(m_renderer != nullptr); // as m_min, m_max are only defined between RenderSetup/RenderRelease
 
       const float height = m_d.m_height;
       const Vertex2D &center = m_curve.GetCenter();
+      // The UI quadtree is a single quadtree in the playfield space: UI colliders bake the part's reference space transform
       const Matrix3D tempMatrix = Matrix3D::MatrixTranslate(-center.x, -center.y, 0.f)
-                             * (((Matrix3D::MatrixRotateZ(ANGTORAD(m_d.m_rotZ))
-                                * Matrix3D::MatrixRotateY(ANGTORAD(m_d.m_rotY)))
-                                * Matrix3D::MatrixRotateX(ANGTORAD(m_d.m_rotX)))
-                                * Matrix3D::MatrixTranslate(center.x, center.y, height));
+         * (((Matrix3D::MatrixRotateZ(ANGTORAD(m_d.m_rotZ)) * Matrix3D::MatrixRotateY(ANGTORAD(m_d.m_rotY))) * Matrix3D::MatrixRotateX(ANGTORAD(m_d.m_rotX)))
+            * Matrix3D::MatrixTranslate(center.x, center.y, height))
+         * m_ptable->GetSceneLayout().GetSpaceToPlayfieldTransform(GetReferenceSpace()).m_transform;
 
       for (int i = 0; i < cvertex; i++)
       {
@@ -136,14 +136,19 @@ void Flasher::PhysicSetup(PhysicsEngine* physics, const bool isUI)
          rgv3d[i].z = v.z;
       }
 
-      Hit3DPoly *const ph3dp = new Hit3DPoly(this, rgv3d, cvertex);
-      physics->AddCollider(ph3dp, isUI);
+      // The shape may be arbitrarily tilted (rotX/rotY): use triangles, whose 3D
+      // inside test works at any orientation, instead of the XY-only Hit3DPoly
+      for (int i = 0; i + 2 < cvertex; ++i)
+      {
+         const Vertex3Ds rgv[3] = { rgv3d[0], rgv3d[i + 1], rgv3d[i + 2] };
+         if (CrossProduct(rgv[2] - rgv[0], rgv[1] - rgv[0]).LengthSquared() < 0.01f)
+            continue; // degenerate sliver: nothing to pick (matches HitTriangle's degenerate threshold)
+         AddHitObject(physics, new HitTriangle(this, rgv, physics->GetPhysicProfile()), isUI);
+      }
    }
 }
 
-void Flasher::PhysicRelease(PhysicsEngine* physics, const bool isUI)
-{
-}
+void Flasher::PhysicRelease(PhysicsEngine *physics, const bool isUI) { ReleaseHitObjects(isUI); }
 
 void Flasher::FlipY(const Vertex2D& pvCenter)
 {
@@ -896,9 +901,13 @@ void Flasher::RenderSetup(Renderer *renderer)
       m_vertices[i].ny = 0.f;
       m_vertices[i].nz = 1.f;
    }
-   
-   const float inv_width = 1.0f / (m_curve.GetMaxBound().x - m_curve.GetMinBound().x);
-   const float inv_height = 1.0f / (m_curve.GetMaxBound().y - m_curve.GetMinBound().y);
+
+   // A degenerate curve scaled flat on an axis has a zero extent: 1/0 would make
+   // the texture coordinates Inf, and (x-min)*Inf produces NaN vertices
+   const float boundWidth = m_curve.GetMaxBound().x - m_curve.GetMinBound().x;
+   const float boundHeight = m_curve.GetMaxBound().y - m_curve.GetMinBound().y;
+   const float inv_width = (boundWidth != 0.f) ? 1.0f / boundWidth : 0.f;
+   const float inv_height = (boundHeight != 0.f) ? 1.0f / boundHeight : 0.f;
    const float inv_tablewidth = 1.0f / (m_ptable->m_right - m_ptable->m_left);
    const float inv_tableheight = 1.0f / (m_ptable->m_bottom - m_ptable->m_top);
    for (auto& v : m_vertices)
@@ -1074,6 +1083,10 @@ void Flasher::Render(const unsigned int renderMask)
    m_renderer->m_renderDevice->ResetRenderState();
    m_renderer->m_renderDevice->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
 
+   // Flashers do not write depth, except on the desktop backdrop where, like all backdrop parts, they write depth 0 (see
+   // RenderView::UpdateDesktopBackdropShaderMatrix) for the postprocessing to skip them (backdrop displays are tonemapped by their shader)
+   const RenderState::RenderStateValue depthWrite = m_desktopBackdrop ? RenderState::RS_TRUE : RenderState::RS_FALSE;
+
    const vec4 color = convertColor(m_d.m_color, alpha * m_d.m_intensity_scale / 100.0f);
    const float clampedModulateVsAdd = min(max(m_d.m_modulate_vs_add, 0.0001f), 0.9999f); // avoid 0, as it disables the blend and avoid 1 as it looks not good with day->night changes
 
@@ -1171,9 +1184,12 @@ void Flasher::Render(const unsigned int renderMask)
 
          // Check if this flasher is used as a lightmap and should be convoluted with the light shadows
          if (m_lightmap != nullptr && m_lightmap->m_d.m_shadows == ShadowMode::RAYTRACED_BALL_SHADOWS)
+         {
             m_renderer->m_renderDevice->m_flasherShader->SetVector(ShaderUniform::lightCenter_doShadow, m_lightmap->m_d.m_vCenter.x, m_lightmap->m_d.m_vCenter.y, m_lightmap->GetCurrentHeight(), 1.0f);
+            m_renderer->m_renderDevice->m_flasherShader->SetFloat(ShaderUniform::lightRadius, m_lightmap->GetLightRadius());
+         }
 
-         m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_FALSE);
+         m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, depthWrite);
          if (m_d.m_addBlend != FlasherData::AB_NONE)
             SetupAddBlendState();
          else
@@ -1209,14 +1225,13 @@ void Flasher::Render(const unsigned int renderMask)
             const int dmdProfile = clamp(m_d.m_renderStyle, 0, 6); // 7 DMD profiles, see Renderer::m_dmdDotColor & co
             // The legacy renderer has no additive blend encoding, it outputs a plain alpha blended color
             const float addModulate = SetupDisplayBlend(!m_renderer->IsLegacyDMDRenderer(dmdProfile));
-            m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_FALSE);
+            m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, depthWrite);
             const vec3 dotTint = m_renderFrame->m_format == BaseTexture::BW_FP32 ? vec3(color.x, color.y, color.z) : vec3(1.f, 1.f, 1.f);
             m_renderer->SetupDMDRender(dmdProfile, m_desktopBackdrop, dotTint, color.w, m_renderFrame, m_d.m_modulate_vs_add, addModulate, m_desktopBackdrop ? Renderer::Reinhard : Renderer::Linear,
                m_transformedVertices.data(), vec4(m_d.m_glassPadLeft, m_d.m_glassPadTop, m_d.m_glassPadRight, m_d.m_glassPadBottom), vec3(1.f, 1.f, 1.f), m_d.m_glassRoughness,
                glass ? glass : nullptr, vec4(0.f, 0.f, 1.f, 1.f), vec3(GetRValue(m_d.m_glassAmbient) / 255.f, GetGValue(m_d.m_glassAmbient) / 255.f, GetBValue(m_d.m_glassAmbient) / 255.f), true /* unmirror */);
-            // DMD flasher are rendered transparent. They used to be drawn as a separate pass after opaque parts and before other transparents.
-            // There we shift the depthbias to reproduce this behavior for backward compatibility.
-            m_renderer->m_renderDevice->DrawMesh(m_renderer->m_renderDevice->m_DMDShader, true, pos, m_d.m_depthBias - 10000.f, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
+            // DMD flashers are rendered transparent, their depth bias shifted by kOverlayDepthShift to sort them after the other transparent parts
+            m_renderer->m_renderDevice->DrawMesh(m_renderer->m_renderDevice->m_DMDShader, true, pos, m_d.m_depthBias - kOverlayDepthShift, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
          }
          break;
 
@@ -1227,14 +1242,14 @@ void Flasher::Render(const unsigned int renderMask)
             UploadRenderFrame(display);
             Texture *const glass = m_ptable->GetImage(m_d.m_szImageA);
             const float addModulate = SetupDisplayBlend(true);
-            m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_FALSE);
+            m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, depthWrite);
             const vec3 crtTint = vec3(color.x, color.y, color.z);
             const int crtProfile = clamp(m_d.m_renderStyle, 0, 2);
             m_renderer->SetupCRTRender(crtProfile, m_desktopBackdrop, crtTint, color.w, m_renderFrame, m_d.m_modulate_vs_add, addModulate, m_desktopBackdrop ? Renderer::Reinhard : Renderer::Linear,
                m_transformedVertices.data(), vec4(m_d.m_glassPadLeft, m_d.m_glassPadTop, m_d.m_glassPadRight, m_d.m_glassPadBottom), vec3(1.f, 1.f, 1.f), m_d.m_glassRoughness,
                glass ? glass : nullptr, vec4(0.f, 0.f, 1.f, 1.f), vec3(GetRValue(m_d.m_glassAmbient) / 255.f, GetGValue(m_d.m_glassAmbient) / 255.f, GetBValue(m_d.m_glassAmbient) / 255.f), true /* unmirror */);
-            // We also apply the depth bias shift, not for backward compatibility (as display did not exist before 10.8.1) but for consistency between DMD and Display mode
-            m_renderer->m_renderDevice->DrawMesh(m_renderer->m_renderDevice->m_DMDShader, true, pos, m_d.m_depthBias - 10000.f, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
+            // We also apply the depth bias shift, not for backward compatibility (as display did not exist before 10.9.0) but for consistency between DMD and Display mode
+            m_renderer->m_renderDevice->DrawMesh(m_renderer->m_renderDevice->m_DMDShader, true, pos, m_d.m_depthBias - kOverlayDepthShift, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
          }
 #endif
          break;
@@ -1250,7 +1265,7 @@ void Flasher::Render(const unsigned int renderMask)
             m_renderer->m_renderDevice->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_TRUE);
             m_renderer->m_renderDevice->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
             m_renderer->m_renderDevice->SetRenderState(RenderState::DESTBLEND, RenderState::ONE);
-            m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_FALSE);
+            m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, depthWrite);
             const int renderStyle = clamp(m_d.m_renderStyle % 8, 0, 7); // Shading settings
             const Renderer::SegmentFamily segFamily = static_cast<Renderer::SegmentFamily>(clamp(m_d.m_renderStyle / 8, 0, 4)); // Segments shape
             m_renderer->SetupSegmentRenderer(renderStyle, m_desktopBackdrop, vec3(color.x, color.y, color.z), color.w, segFamily, segs.source->elementType[0], segs.state.frame,
@@ -1258,8 +1273,8 @@ void Flasher::Render(const unsigned int renderMask)
                vec4(m_d.m_glassPadLeft, m_d.m_glassPadTop, m_d.m_glassPadRight, m_d.m_glassPadBottom),
                vec3(1.f, 1.f, 1.f), m_d.m_glassRoughness, glass ? glass : nullptr, vec4(0.f, 0.f, 1.f, 1.f),
                vec3(GetRValue(m_d.m_glassAmbient) / 255.f, GetGValue(m_d.m_glassAmbient) / 255.f, GetBValue(m_d.m_glassAmbient) / 255.f), true /* unmirror */);
-            // We also apply the depth bias shift, not for backward compatibility (as alphaseg display did not exist before 10.8.1) but for consistency between DMD and Display mode
-            m_renderer->m_renderDevice->DrawMesh(m_renderer->m_renderDevice->m_DMDShader, true, pos, m_d.m_depthBias - 10000.f, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
+            // We also apply the depth bias shift, not for backward compatibility (as alphaseg display did not exist before 10.9.0) but for consistency between DMD and Display mode
+            m_renderer->m_renderDevice->DrawMesh(m_renderer->m_renderDevice->m_DMDShader, true, pos, m_d.m_depthBias - kOverlayDepthShift, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
          }
 #endif
          break;
@@ -1271,13 +1286,16 @@ void Flasher::Render(const unsigned int renderMask)
          const int wndId = clamp(m_d.m_renderStyle, (int)VPXWindowId::VPXWINDOW_Backglass, (int)VPXWindowId::VPXWINDOW_Topper);
          const float width = m_curve.GetMaxBound().x - m_curve.GetMinBound().x;
          const float height = m_curve.GetMaxBound().y - m_curve.GetMinBound().y;
+         // A desktop backdrop is drawn without depth test, so only the sorting places it: shift it after the transparent parts like the
+         // DMD and Display modes. In 3D (e.g. the implicit VR backglass), the depth test and the regular sorting apply
+         const float depthBias = m_desktopBackdrop ? m_d.m_depthBias - kOverlayDepthShift : m_d.m_depthBias;
          m_renderer->m_renderDevice->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_FALSE);
          // Draw a solid black background using the common flasher mesh and transform
-         m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_FALSE);
+         m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, depthWrite);
          m_renderer->m_renderDevice->m_basicShader->SetTechnique(ShaderTechnique::unshaded_without_texture);
          m_renderer->m_renderDevice->m_basicShader->SetVector(ShaderUniform::staticColor_Alpha, 0.f, 0.f, 0.f, 1.f);
          m_renderer->m_renderDevice->DrawMesh(
-            m_renderer->m_renderDevice->m_basicShader, true, pos, m_d.m_depthBias, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
+            m_renderer->m_renderDevice->m_basicShader, true, pos, depthBias, m_meshBuffer, RenderDevice::TRIANGLELIST, 0, m_numPolys * 3);
          m_renderer->m_renderDevice->m_basicShader->SetVector(ShaderUniform::staticColor_Alpha, 1.f, 1.f, 1.f, 1.f);
          // Vertices are emitted in (0,0) -> (1,1). We must scale & rotate around center then translate to fit flasher's position
          Matrix3D transform;
@@ -1291,7 +1309,7 @@ void Flasher::Render(const unsigned int renderMask)
             transform = Matrix3D::MatrixTranslate(-0.5f, -0.5f, 0.f) * Matrix3D::MatrixScale(w, h, 0.f) //
                * Matrix3D::MatrixRotateZ(ANGTORAD(m_d.m_rotZ)) // Desktop backdrop must be rendered with z=0, so no X and y rotation nor height, and a z scale at 0
                * Matrix3D::MatrixTranslate(m_curve.GetMinBound().x * sx + 0.5f * w, m_curve.GetMinBound().y * sy + 0.5f * h, 0.f); //
-            context = &m_renderer->GetAncillaryRenderContext(static_cast<VPXWindowId>(wndId), width, height, m_desktopBackdrop, true, m_d.m_depthBias - pos.z, transform);
+            context = &m_renderer->GetAncillaryRenderContext(static_cast<VPXWindowId>(wndId), width, height, m_desktopBackdrop, true, depthBias - pos.z, transform);
             context->outWidth = w;
             context->outHeight = h;
          }
@@ -1310,7 +1328,7 @@ void Flasher::Render(const unsigned int renderMask)
             }
             transform = Matrix3D::MatrixTranslate(-0.5f, -0.5f, 0.f) * Matrix3D::MatrixScale(flipX * width, flipY * height, 0.f) * rotation //
                * Matrix3D::MatrixTranslate(m_curve.GetMinBound().x + 0.5f * width, m_curve.GetMinBound().y + 0.5f * height, m_d.m_height);
-            context = &m_renderer->GetAncillaryRenderContext(static_cast<VPXWindowId>(wndId), width, height, m_desktopBackdrop, true, m_d.m_depthBias - pos.z, transform);
+            context = &m_renderer->GetAncillaryRenderContext(static_cast<VPXWindowId>(wndId), width, height, m_desktopBackdrop, true, depthBias - pos.z, transform);
             context->outWidth = width;
             context->outHeight = height;
          }

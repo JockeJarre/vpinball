@@ -299,6 +299,16 @@ VS_OUTPUT_2D vs_main_no_trafo_subpixel(const in float4 vPosition : POSITION0, co
    return Out;
 }
 
+VS_OUTPUT_2D vs_main_no_trafo_scaled(const in float4 vPosition : POSITION0, const in float2 tc : TEXCOORD0)
+{
+   VS_OUTPUT_2D Out;
+   Out.pos = float4(vPosition.xy, 0.0, 1.0);
+   // DirectX has 0,0 at the top left corner of the first texel. Pixel perfect sampling needs coordinates to be offseted by half a texel.
+   // For scaled copies, the sampling grid is the output one, so the offset is half an output texel (inverse output size passed in w_h_height.zw), not half a source texel
+   Out.tex0 = tc + 0.5 * w_h_height.zw;
+   return Out;
+}
+
 //
 // PS functions
 //
@@ -900,29 +910,6 @@ float4 ps_main_fb_copy(const in VS_OUTPUT_2D IN) : COLOR
 }
 
 
-// cos_hemisphere_sample & rotate_to_vector_upper are defined in FXAAStereoAO
-float4 ps_main_fb_irradiance(const in VS_OUTPUT_2D IN) : COLOR
-{
-   // Compute sample direction
-   const float phi   = PI + IN.tex0.x * (2.0 * PI);
-   const float theta =      IN.tex0.y        * PI;
-   const float3 N = float3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
-
-   // Monte Carlo integration of hemispherical radiance -> irradiance
-   const int NumSamples = 65536; // Limit to 32768 or 65536, will fail on macOS Metal otherwise
-   const float InvNumSamples = 1.0 / float(NumSamples);
-   const float g = 25962.0 / float(NumSamples); // 25962 = matching rank-1 generator constant for 65536 samples, 15936 for 32768 samples
-   float3 irradiance = float3(0., 0., 0.);
-   [unroll(1)] for (int i=0; i<NumSamples; ++i) {
-      const float2 u = float2(float(i) * InvNumSamples, frac(float(i) * g));
-      const float3 Li = rotate_to_vector_upper(cos_hemisphere_sample(u), N);
-      const float2 uv = ray_to_equirectangular_uv(Li);
-      irradiance += texNoLod(tex_fb_unfiltered, uv).rgb * InvNumSamples;
-   }
-   return float4(irradiance, 1.0);
-}
-
-
 //
 // Techniques
 //
@@ -1242,20 +1229,9 @@ technique fb_copy
 {
     pass P0
     {
-        VertexShader = compile vs_3_0 vs_main_no_trafo();
+        VertexShader = compile vs_3_0 vs_main_no_trafo_scaled();
         PixelShader = compile ps_3_0 ps_main_fb_copy();
     }
-}
-
-//
-
-technique fb_irradiance
-{
-	pass P0
-	{
-		VertexShader = compile vs_3_0 vs_main_no_trafo();
-		PixelShader  = compile ps_3_0 ps_main_fb_irradiance();
-	}
 }
 
 //

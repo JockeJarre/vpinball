@@ -172,15 +172,23 @@ bool Ball::PhysicUpdate(class PhysicsEngine *physics, const bool isUI)
 
 void Ball::PhysicSetup(PhysicsEngine* physics, const bool isUI)
 {
-   if (!isUI && GetPartGroup() != nullptr && GetPartGroup()->GetReferenceSpace() != PartGroupData::SpaceReference::SR_PLAYFIELD)
+   if (!isUI && GetReferenceSpace() != PartGroupData::SpaceReference::Playfield)
       return;
 
-   physics->AddCollider(&m_hitBall, isUI);
+   if (isUI)
+   {
+      m_hitBall.SetPhysics(physics);
+      m_hitBall.CalcHitBBox();
+   }
+   else
+      physics->AddCollider(&m_hitBall, false); // Register the ball and its HitBall with the dynamic quadtree & movers
+   TrackHitObject(&m_hitBall, isUI); // HitBall is a member: tracked as contributed but not owned
 }
 
 void Ball::PhysicRelease(PhysicsEngine* physics, const bool isUI)
 {
    physics->RemoveCollider(&m_hitBall, isUI);
+   UntrackHitObjects(isUI);
 }
 
 #pragma endregion
@@ -199,10 +207,18 @@ void Ball::RenderSetup(Renderer *renderer)
       m_d.m_bulb_intensity_scale = m_ptable->m_defaultBulbIntensityScaleOnBall;
       m_d.m_decalMode = m_ptable->m_BallDecalMode;
       m_d.m_szImage = m_ptable->m_ballImage;
-      m_d.m_pinballEnvSphericalMapping = m_ptable->m_ballSphericalMapping;
       m_d.m_imageDecal = m_ptable->m_ballImageDecal;
    }
 
+   ResolveImages();
+}
+
+void Ball::ResolveImages()
+{
+   if (m_renderer == nullptr) // Not set up for rendering yet: RenderSetup resolves them
+      return;
+   if (m_d.m_useTableRenderSettings) // Before the overwrite image forces it, so that it is restored when the overwrite is turned off
+      m_d.m_pinballEnvSphericalMapping = m_ptable->m_ballSphericalMapping;
    if (m_d.m_useTableRenderSettings && m_renderer->m_overwriteBallImages && m_renderer->m_ballImage)
    {
       m_pinballEnv = m_renderer->m_ballImage.get();
@@ -268,7 +284,6 @@ void Ball::Render(const unsigned int renderMask)
 
    if (isUIPass)
    {
-      const bool lowDetailBall = (m_ptable->GetDetailLevel() < 10);
       const Matrix3D ballTrafo = Matrix3D::MatrixScale(m_hitBall.m_d.m_radius) * Matrix3D::MatrixTranslate(pos.x, pos.y, pos.z);
       RenderMeshDesc ball;
       ball.mesh = m_renderer->m_ballMeshBuffer;
@@ -276,8 +291,8 @@ void Ball::Render(const unsigned int renderMask)
       ball.transform = &ballTrafo;
       ball.uiEdgeMesh = &m_meshEdgeBuffer;
       ball.edgeMode = UIEdgeMode::TriWire;
-      ball.edgeTriIndices = lowDetailBall ? basicBallLoIndices : basicBallMidIndices;
-      ball.edgeTriCount = lowDetailBall ? basicBallLoNumFaces : basicBallMidNumFaces;
+      ball.edgeTriIndices = basicBallLoIndices;
+      ball.edgeTriCount = basicBallLoNumFaces;
       ball.edgeTriIndices16 = true;
       m_renderer->RenderMesh(renderMask, ball, {});
       return;
@@ -293,42 +308,52 @@ void Ball::Render(const unsigned int renderMask)
       1.0f / (m_ptable->m_bottom - m_ptable->m_top), 
       saturate(m_ptable->m_ballPlayfieldReflectionStrength * m_d.m_playfieldReflectionStrength), 0.f);
 
-   // collect the x nearest lights that can reflect on balls
-   vector<Light*>& reflectedLights = m_renderer->m_ballReflectedLights;
-   // Sort the candidate lights nearest-first. -ffp-contract=fast (CMakeLists) lets the compiler contract this
-   // distance math (FMA) differently between libc++'s several inlined comparison sites, so the comparator stops
-   // being a consistent strict weak ordering and libc++'s introsort reads out of bounds -> crash (#3528;
-   // macOS/clang only, libstdc++ tolerates it). Routing each key through volatile yields one stable,
-   // identically-rounded value at every site. The non-finite clamp keeps the order total as a safety net; it
-   // uses a bit test on purpose because the GNU build adds -ffast-math, which makes std::isfinite() unreliable.
-   const auto sqDistToBall = [this](const Light* const pLight) -> float {
-      const float raw = Vertex3Ds(pLight->m_d.m_vCenter.x - m_hitBall.m_d.m_pos.x, pLight->m_d.m_vCenter.y - m_hitBall.m_d.m_pos.y, pLight->m_d.m_meshRadius + pLight->m_surfaceHeight - m_hitBall.m_d.m_pos.z).LengthSquared(); //!! z pos
-      volatile float vd = raw; // barrier: one stable, identically-rounded value at every inlined compare site
-      const float d = vd;
-      return ((float_as_uint(d) & 0x7F800000u) == 0x7F800000u) ? FLT_MAX : d; // exponent all-ones => Inf/NaN -> sorts last
-   };
-   std::ranges::sort(reflectedLights.begin(), reflectedLights.end(),
-      [&sqDistToBall](const Light* const pLight1, const Light* const pLight2) { return sqDistToBall(pLight1) < sqDistToBall(pLight2); });
+   // Lights reflected on the ball: the MAX_BALL_LIGHT_SOURCES with the largest estimated contribution (emission over squared distance,
+   // the shader falloff without its range window), so lights that are off never take a slot with low/no contribution. Each key is computed once and inserted
+   // into the slots: no sort comparator to keep consistency (see #3528).
+   const Light* selectedLights[MAX_BALL_LIGHT_SOURCES];
+   float selectedKeys[MAX_BALL_LIGHT_SOURCES];
+   unsigned int numSelectedLights = 0;
+   for (const Light* const light : m_renderer->m_ballReflectedLights)
+   {
+      const vec4 color = convertColor(light->m_d.m_color, 1.f);
+      const float d2 = Vertex3Ds(light->m_d.m_vCenter.x - m_hitBall.m_d.m_pos.x, light->m_d.m_vCenter.y - m_hitBall.m_d.m_pos.y, light->GetCurrentHeight() - m_hitBall.m_d.m_pos.z).LengthSquared();
+      const float key = map_bulblight_to_emission(light) * max(max(color.x, color.y), color.z) / (d2 + 1.f);
+      if (!(key > 0.f) || (numSelectedLights == MAX_BALL_LIGHT_SOURCES && key <= selectedKeys[MAX_BALL_LIGHT_SOURCES - 1]))
+         continue;
+      unsigned int slot = min(numSelectedLights, MAX_BALL_LIGHT_SOURCES - 1u);
+      numSelectedLights = min(numSelectedLights + 1u, static_cast<unsigned int>(MAX_BALL_LIGHT_SOURCES));
+      for (; slot > 0 && selectedKeys[slot - 1] < key; --slot)
+      {
+         selectedKeys[slot] = selectedKeys[slot - 1];
+         selectedLights[slot] = selectedLights[slot - 1];
+      }
+      selectedKeys[slot] = key;
+      selectedLights[slot] = light;
+   }
+   // Light positions, emissions and radii (lights are spheres, see DoBallLight in the ball shaders)
    #if defined(ENABLE_OPENGL) || defined(ENABLE_BGFX)
-   float lightPos[MAX_LIGHT_SOURCES + MAX_BALL_LIGHT_SOURCES][4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-   float lightEmission[MAX_LIGHT_SOURCES + MAX_BALL_LIGHT_SOURCES][4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-   float *pLightPos = (float *)lightPos, *pLightEm = (float *)lightEmission;
+   float lightPos[MAX_LIGHT_SOURCES + MAX_BALL_LIGHT_SOURCES][4] = {};
+   float lightEmission[MAX_LIGHT_SOURCES + MAX_BALL_LIGHT_SOURCES][4] = {}; // Radius in w
+   float *pLightPos = (float *)lightPos, *pLightEm = (float *)lightEmission, *pLightRadius = (float *)lightEmission + 3;
    constexpr int lightStride = 4, lightOfs = 0;
    #elif defined(ENABLE_DX9)
-   struct CLight
+   struct CLight // See CLight in Material.fxh
    {
       float vPos[3];
+      float fRadius;
       float vEmission[3];
+      float fPad;
    };
-   CLight l[MAX_LIGHT_SOURCES + MAX_BALL_LIGHT_SOURCES];
-   float *pLightPos = (float *)l, *pLightEm = (float *)l;
-   constexpr int lightStride = 6, lightOfs = 3;
+   CLight l[MAX_LIGHT_SOURCES + MAX_BALL_LIGHT_SOURCES] = {};
+   float *pLightPos = (float *)l, *pLightEm = (float *)l, *pLightRadius = (float *)l + 3;
+   constexpr int lightStride = 8, lightOfs = 4;
    #endif
    vec4 emission = convertColor(m_ptable->m_Light[0].emission, 1.f);
    emission.x *= m_ptable->m_lightEmissionScale * m_renderer->m_sceneLighting.GetGlobalEmissionScale();
    emission.y *= m_ptable->m_lightEmissionScale * m_renderer->m_sceneLighting.GetGlobalEmissionScale();
    emission.z *= m_ptable->m_lightEmissionScale * m_renderer->m_sceneLighting.GetGlobalEmissionScale();
-   for (unsigned int i2 = 0; i2 < MAX_LIGHT_SOURCES; ++i2)
+   for (unsigned int i2 = 0; i2 < MAX_LIGHT_SOURCES; ++i2) // The table lights are points (radius 0)
    {
       const int pPos = i2 * lightStride, pEm = pPos + lightOfs;
       memcpy(&pLightPos[pPos], &m_ptable->m_Light[i2].pos, sizeof(float) * 3);
@@ -337,25 +362,24 @@ void Ball::Render(const unsigned int renderMask)
    for (unsigned int light_i = 0; light_i < MAX_BALL_LIGHT_SOURCES; ++light_i)
    {
       const int pPos = (light_i + MAX_LIGHT_SOURCES) * lightStride, pEm = pPos + lightOfs;
-      if (light_i < reflectedLights.size())
+      if (light_i < numSelectedLights)
       {
-         pLightPos[pPos + 0] = reflectedLights[light_i]->m_d.m_vCenter.x;
-         pLightPos[pPos + 1] = reflectedLights[light_i]->m_d.m_vCenter.y;
-         pLightPos[pPos + 2] = reflectedLights[light_i]->GetCurrentHeight();
-         const float c = map_bulblight_to_emission(reflectedLights[light_i]) * m_d.m_bulb_intensity_scale;
-         const vec4 color = convertColor(reflectedLights[light_i]->m_d.m_color, 1.f);
+         const Light* const light = selectedLights[light_i];
+         pLightPos[pPos + 0] = light->m_d.m_vCenter.x;
+         pLightPos[pPos + 1] = light->m_d.m_vCenter.y;
+         pLightPos[pPos + 2] = light->GetCurrentHeight();
+         const float c = map_bulblight_to_emission(light) * m_d.m_bulb_intensity_scale;
+         const vec4 color = convertColor(light->m_d.m_color, 1.f);
          pLightEm[pEm + 0] = color.x * c;
          pLightEm[pEm + 1] = color.y * c;
          pLightEm[pEm + 2] = color.z * c;
+         pLightRadius[pPos] = light->GetLightRadius();
       }
-      else //!! rather just set the max number of ball lights!?
+      else // Unused slot
       {
          pLightPos[pPos + 0] = -100000.0f;
          pLightPos[pPos + 1] = -100000.0f;
          pLightPos[pPos + 2] = -100000.0f;
-         pLightEm[pEm + 0] = 0.0f;
-         pLightEm[pEm + 1] = 0.0f;
-         pLightEm[pEm + 2] = 0.0f;
       }
    }
    #if defined(ENABLE_OPENGL) || defined(ENABLE_BGFX)
@@ -365,14 +389,8 @@ void Ball::Render(const unsigned int renderMask)
    m_renderer->m_renderDevice->m_ballShader->SetFloat4v(ShaderUniform::ballPackedLights, (vec4 *)l, sizeof(CLight) * (MAX_LIGHT_SOURCES + MAX_BALL_LIGHT_SOURCES) / (4 * sizeof(float)));
    #endif
 
-   // now for a weird hack: make material more rough, depending on how near the nearest lightsource is, to 'emulate' the area of the bulbs (as VP only features point lights so far)
-   float Roughness = 0.8f;
-   if (!reflectedLights.empty())
-   {
-       const float dist = Vertex3Ds(reflectedLights[0]->m_d.m_vCenter.x - m_hitBall.m_d.m_pos.x, reflectedLights[0]->m_d.m_vCenter.y - m_hitBall.m_d.m_pos.y, reflectedLights[0]->m_d.m_meshRadius + reflectedLights[0]->m_surfaceHeight - m_hitBall.m_d.m_pos.z).Length(); //!! z pos
-       Roughness = min(max(dist*0.006f, 0.4f), Roughness);
-   }
-   const vec4 rwem(exp2f(10.0f * Roughness + 1.0f), 0.f, 1.f, 0.05f);
+   // Ball roughness (Blinn-Phong power 512), widened per light by its size in the shader (see DoBallLight)
+   const vec4 rwem(exp2f(10.0f * 0.8f + 1.0f), 0.f, 1.f, 0.05f);
    m_renderer->m_renderDevice->m_ballShader->SetVector(ShaderUniform::Roughness_WrapL_Edge_Thickness, &rwem);
 
    // ************************* draw the ball itself ****************************
@@ -392,14 +410,12 @@ void Ball::Render(const unsigned int renderMask)
          // compute size of the rendered ball on viewport, then apply reversed viewport rotation, then compute stretch correction
          const int w = m_renderer->m_renderDevice->GetCurrentRenderTarget()->GetWidth();
          const int h = m_renderer->m_renderDevice->GetCurrentRenderTarget()->GetHeight();
-         const float viewportRot = -ANGTORAD(m_ptable->GetViewSetup().GetRotation(m_renderer->m_stereo3D, w, h));
+         const float viewportRot = -ANGTORAD(m_renderer->GetActiveView()->GetOutputRotationDegrees());
          const float c = cosf(viewportRot), s = sinf(viewportRot);
          const float rx = (xMax - xMin) * (float)w;
          const float ry = (yMax - yMin) * (float)h;
          const float sx = fabsf(c * rx - s * ry);
          const float sy = fabsf(s * rx + c * ry);
-         // only shrink ball to avoid artifact of the ball being rendered over resting parts
-         /* if (sy > sx) antiStretch.y = sx / sy; else antiStretch.x = sy / sx; */
          // balance stretching/enlarging to avoid having too much size difference between ball at the top / ball at the bottom
          antiStretch.x = 0.5f * (1.0f + sy / sx);
          antiStretch.y = 0.5f * (1.0f + sx / sy);
@@ -433,9 +449,6 @@ void Ball::Render(const unsigned int renderMask)
                 m_hitBall.m_orientation.m_d[0][2], m_hitBall.m_orientation.m_d[1][2], m_hitBall.m_orientation.m_d[2][2], 0.0f,
                 0.f, 0.f, 0.f, 1.f);
    const Matrix3D scale = Matrix3D::MatrixScale(m_hitBall.m_d.m_radius * antiStretch.x, m_hitBall.m_d.m_radius * antiStretch.y, m_hitBall.m_d.m_radius * antiStretch.y);
-   //const Matrix3D trans = Matrix3D::MatrixTranslate(m_hitBall.m_d.m_pos.x, m_hitBall.m_d.m_pos.y, zheight);
-   //const Matrix3D m3D_full = rot * scale * trans;
-   //m_renderer->m_renderDevice->m_ballShader->SetMatrix(ShaderUniform::orientation, &m3D_full);
 
    m_renderer->m_renderDevice->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_TRUE);
    bool sphericalMapping;
@@ -502,7 +515,7 @@ void Ball::Render(const unsigned int renderMask)
    Vertex3D_NoTex2 *const quadVerts = static_cast<Vertex3D_NoTex2 *>(m_renderer->m_renderDevice->GetCurrentPass()->m_commands.back()->GetQuadVertices());
    AddRef(); // The ball may be destroyed by the script, so we need to hold a ref on it until the end of frame command below releases it
    m_renderer->m_renderDevice->AddBeginOfFrameCmd(
-      [this, rotScale = rot * scale, ss, quadVerts, worldViewInverse, worldViewProj, nEyes, rd = m_renderer->m_renderDevice, scheduleTimestamp = usec()]()
+      [this, rotScale = rot * scale, ss, quadVerts, worldViewInverse, worldViewProj, nEyes, rd = m_renderer->m_renderDevice, scheduleTimestamp = SDL_GetTicksNS() / 1000]()
       {
          // Adjust ball position to latest physics position
          vec3 posl = m_hitBall.m_d.m_pos;
@@ -512,7 +525,7 @@ void Ball::Render(const unsigned int renderMask)
          // - the time the display will need to actually show it (1ms is just a magic number here)
          if (g_pplayer->IsPlaying())
          {
-            const float delay = (float)(static_cast<double>(usec() - g_pplayer->m_timeUpdateTimeStamp) / 1000000.) + rd->GetPredictedDisplayDelay() + 0.001f;
+            const float delay = (float)(static_cast<double>(SDL_GetTicksNS() / 1000 - g_pplayer->m_timeUpdateTimeStamp) / 1000000.) + rd->GetPredictedDisplayDelay() + 0.001f;
             posl += delay * m_hitBall.m_d.m_vel;
          }
          if (m_hitBall.m_d.m_lockedInKicker)

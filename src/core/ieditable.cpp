@@ -61,6 +61,13 @@ bool IEditable::IsChild(const PartGroup* group) const
    return parent == group;
 }
 
+VPX::SpaceReference IEditable::GetReferenceSpace() const
+{
+   if (m_desktopBackdrop || m_partGroup == nullptr)
+      return VPX::SpaceReference::Playfield;
+   return m_partGroup->GetReferenceSpace();
+}
+
 bool IEditable::IsUIVisible(const bool applyPartGroupVisibility) const
 {
    return m_uiVisible && (!applyPartGroupVisibility || GetPartGroup() == nullptr || GetPartGroup()->IsUIVisible(true));
@@ -121,7 +128,7 @@ void IEditable::LoadSharedEditableField(const int tag, IObjectReader& reader)
       m_onLoadExpectedPartGroup = std::move(layerName);
       break;
    }
-   case FID(GRUP): // 10.8.1 groups (unlimited number of hierarchical parenting with properties)
+   case FID(GRUP): // 10.9.0 groups (unlimited number of hierarchical parenting with properties)
    {
       m_onLoadExpectedPartGroup = reader.AsString();
       break;
