@@ -19,6 +19,90 @@ static inline float InvsRGB(const float x) { return (x <= 0.04045f) ? (x * (floa
 MSGPI_BOOL_VAL_SETTING(showGrillProp, "ShowGrill", "Show Grill", "Show the grill part at the bottom of the backglass image (when disabled, it is cropped)", true, false);
 MSGPI_BOOL_VAL_SETTING(upgradedSegRenderingProp, "UpgradedSegmentRendering", "Upgraded segment rendering",
    "Render LED score displays with the upgraded segment renderer (turn off for the original B2S segment rendering)", true, true);
+// The setting is hand rolled from MSGPI_BOOL_VAL_SETTING: the host composites the less prioritized renderers of the
+// window below us (see AncillaryRendererDef::isLayeredOverlay) only while we declare that we leave untouched areas,
+// so a change of this setting must be announced: the setter broadcasts the renderer list refresh, which makes the
+// host ask us for the renderers again (OnGetRenderer fills the flag from here)
+static const MsgPluginAPI* s_msgApi = nullptr;
+static unsigned int s_endpointId = 0;
+static unsigned int s_auxRendererChgId = 0;
+// What the running host announced about its extended API (VPXPI_MSG_HOST_FEATURES, 0 = it announced nothing,
+// as the official builds do: they do not know the message). The plugin is built against extended plugin headers
+// (isLayered, isLayeredOverlay): fields added at the end of structs the other side allocates are only safe to
+// touch on a host that declared the matching feature, an official host reads and writes with its own, smaller
+// layouts and never tells us about fields it does not have
+static unsigned int s_hostFeatures = 0;
+static bool s_hostFeaturesLatched = false; // the layout of the host's structures must not change mid session: one
+                                            // collection done at 40 bytes and the next at 48 scrambles both ways
+static unsigned int s_hostFeaturesMsgId = 0;
+static void OnHostFeatures(const unsigned int, void*, void* msgData)
+{
+   // Message ids are shared integers recycled once their last user releases them: a handler subscribed to a recycled
+   // id gets foreign messages (a broadcasted settings id of 1, for instance, reads as 'ancillary layering supported',
+   // and the plugin then strides the host's entry array for a layout the host does not have, which corrupts its
+   // heap). Accept only payloads identified as announcements
+   if (msgData == nullptr || s_hostFeaturesLatched)
+      return;
+   const VPXHostFeaturesMsg* msg = static_cast<const VPXHostFeaturesMsg*>(msgData);
+   if (msg->magic == VPXPLUGIN_HOSTFEATURES_MAGIC) {
+      s_hostFeatures = msg->features & VPXPLUGIN_HOSTFEATURE_ANCILLARY_LAYERING;
+      s_hostFeaturesLatched = true;
+   }
+   // Hosts of the first announcement generation, which announced a 4 bytes long struct with no magic: this plugin
+   // holds the message id for its whole life, so nothing else can broadcast on it, and the features field of that
+   // struct sits at the same offset: accept it. It can arrive at any time (a host which announces on plugin load,
+   // while a collection may already be running), so it is accepted as is: the magic hosts settle the layout at load
+   else
+      s_hostFeatures = msg->features & VPXPLUGIN_HOSTFEATURE_ANCILLARY_LAYERING;
+}
+bool HostSupportsAncillaryLayering() { return (s_hostFeatures & VPXPLUGIN_HOSTFEATURE_ANCILLARY_LAYERING) != 0; }
+static int shineThroughProp_Val = 0;
+static int shineThroughProp_Get() { return shineThroughProp_Val; }
+static void shineThroughProp_Set(int v)
+{
+   if (shineThroughProp_Val == v)
+      return;
+   shineThroughProp_Val = v;
+   if (s_msgApi != nullptr)
+      s_msgApi->BroadcastMsg(s_endpointId, s_auxRendererChgId, nullptr);
+}
+static MsgSettingDef shineThroughProp { .propId = "ShineThrough", .name = "Transparent parts shine through",
+   .description = "Leave the areas the backglass images leave transparent unpainted: the displays the artwork opens over "
+      "are drawn behind it, like a real backbox showing a display behind its grill. When the window is composited "
+      "(the host 'Transparent Plugin Rendering' setting) what the plugins below us shines through those areas. Turned "
+      "off the view stays fully opaque: the displays are drawn on top of the artwork, as it always was",
+   .isUserEditable = 1, .type = MSGPI_SETTING_TYPE_BOOL, .boolDef = { 0, &shineThroughProp_Get, &shineThroughProp_Set } };
+
+// Whether our own drawing leaves the areas it does not cover untouched: the 'Transparent parts shine through'
+// setting. Read by the server when the host collects our window renderers, for
+// AncillaryRendererDef::isLayeredOverlay, which is what makes the host composite the window
+bool ShineThrough() { return shineThroughProp_Get() != 0; }
+
+// Whether the drawing itself may leave areas untouched, i.e. whether there is anything behind them: the setting
+// above, and the host telling us at the render call (VPXRenderContext2D::isLayered) that the window is composited,
+// so that the renderers below it are drawn as well. Not composited (the host layering master switch off, no other
+// renderer claiming the window), the areas we would leave open show the window clear: the whole window is then
+// painted, as it always was. The declaration (ShineThrough) and the drawing (this) can therefore differ, and must:
+// we declare the capability, the host decides whether it is used, and we draw for what it decided. The host
+// feature check comes first and short circuits: a host which announced nothing hands over contexts built with
+// its own, smaller layout, and reading isLayered from one would read past its struct (see VPXPlugin.h)
+static bool TransparencyActive(VPXRenderContext2D* ctx) { return HostSupportsAncillaryLayering() && ctx != nullptr && ctx->isLayered != 0 && shineThroughProp_Get() != 0; }
+
+// Set the 'Transparent parts shine through' setting up for the running host and log what the host can do: the
+// transparency is a host feature (compositing the window's renderers below ours), a host which announced nothing
+// (any official Visual Pinball build) can not honor it. Nothing is drawn differently in that case (the setting
+// is hidden below), and the setting is hidden from the settings page: the host reads isUserEditable when it
+// builds the page. Called when the first server is created: the host announcement, if the host has one, has been
+// sent right after loading the plugin, long before any script runs
+void AnnounceHostCapabilities()
+{
+   const bool layered = HostSupportsAncillaryLayering();
+   shineThroughProp.isUserEditable = layered ? 1 : 0;
+   if (layered)
+      LOGI("Host announces ancillary renderer layering: the 'Transparent parts shine through' setting is available");
+   else
+      LOGI("The running host does not announce ancillary renderer layering (an official Visual Pinball build): transparency is not available, the backglass is drawn opaque as it always was and the 'Transparent parts shine through' setting is hidden. A Visual Pinball built with the ancillary window renderer compositing brings it back");
+}
 
 static const char* dualModeValues[] = { "Authentic", "Fantasy" };
 MSGPI_ENUM_VAL_SETTING(dualModeProp, "DualMode", "Dual Mode", "Active mode for dual backglasses (authentic or fantasy)", true, 1, 2, dualModeValues, 1);
@@ -96,9 +180,31 @@ B2SRenderer::~B2SRenderer()
 
 void B2SRenderer::RegisterSettings(const MsgPluginAPI* const msgApi, unsigned int endpointId)
 {
+   // Needed by the 'Transparent parts shine through' setter to announce a renderer list change, see above. Kept
+   // for the whole plugin life (settings are registered once, renderers and servers come and go with tables)
+   s_msgApi = msgApi;
+   s_endpointId = endpointId;
+   s_auxRendererChgId = msgApi->GetMsgID(VPXPI_NAMESPACE, VPXPI_EVT_AUX_RENDERER_CHG);
+   // Listen for the host features announcement (see above): the host sends it right after loading the plugin,
+   // an official host built without the message never sends it and the feature stays off
+   s_hostFeaturesMsgId = msgApi->GetMsgID(VPXPI_NAMESPACE, VPXPI_MSG_HOST_FEATURES);
+   msgApi->SubscribeMsg(endpointId, s_hostFeaturesMsgId, &OnHostFeatures, nullptr);
    msgApi->RegisterSetting(endpointId, &showGrillProp);
    msgApi->RegisterSetting(endpointId, &dualModeProp);
    msgApi->RegisterSetting(endpointId, &upgradedSegRenderingProp);
+   msgApi->RegisterSetting(endpointId, &shineThroughProp);
+}
+
+void B2SRenderer::UnregisterSettings(const MsgPluginAPI* const msgApi)
+{
+   msgApi->UnsubscribeMsg(s_hostFeaturesMsgId, &OnHostFeatures, nullptr);
+   msgApi->ReleaseMsgID(s_hostFeaturesMsgId);
+   msgApi->ReleaseMsgID(s_auxRendererChgId);
+   s_hostFeaturesMsgId = 0;
+   s_auxRendererChgId = 0;
+   s_hostFeatures = 0;
+   s_hostFeaturesLatched = false;
+   s_msgApi = nullptr;
 }
 
 namespace
@@ -109,6 +215,8 @@ namespace
    void MSGPIAPI DualModeSet(void*, int v) { dualModeProp_Set(v); }
    int MSGPIAPI UpgradedSegGet(void*) { return upgradedSegRenderingProp_Get(); }
    void MSGPIAPI UpgradedSegSet(void*, int v) { upgradedSegRenderingProp_Set(v); }
+   int MSGPIAPI ShineThroughGet(void*) { return shineThroughProp_Get(); }
+   void MSGPIAPI ShineThroughSet(void*, int v) { shineThroughProp_Set(v); }
 }
 
 int B2SRenderer::FillSettingsItems(PagedUIItemDef* items)
@@ -135,7 +243,14 @@ int B2SRenderer::FillSettingsItems(PagedUIItemDef* items)
    items[2].tooltip = upgradedSegRenderingProp.description;
    items[2].storage = PAGEDUI_STORAGE_HOST;
    items[2].boolProp = { upgradedSegRenderingProp.boolDef.defVal, &UpgradedSegGet, &UpgradedSegSet };
-   return 3;
+   items[3] = {};
+   items[3].type = PAGEDUI_ITEM_BOOL;
+   items[3].id = shineThroughProp.propId;
+   items[3].label = shineThroughProp.name;
+   items[3].tooltip = shineThroughProp.description;
+   items[3].storage = PAGEDUI_STORAGE_HOST;
+   items[3].boolProp = { shineThroughProp.boolDef.defVal, &ShineThroughGet, &ShineThroughSet };
+   return 4;
 }
 
 void B2SRenderer::OnStateSrcChanged(const std::vector<StateSrcId>& items)
@@ -832,6 +947,21 @@ bool B2SRenderer::RenderBackglass(VPXRenderContext2D* ctx, B2SServer* server)
    DispatchScriptTriggers(server);
    UpdateAnimations(m_b2s->m_backglassAnimations, elapsed, server, dualMode);
 
+   // The backglass artwork texture, needed by the DMD overlays for the 'Detect position' action of the editing page
+   const VPXTexture backImage = m_b2s->m_backglassImage.m_image ? m_b2s->m_backglassImage.m_image
+      : m_b2s->m_backglassOffImage.m_image                      ? m_b2s->m_backglassOffImage.m_image
+                                                                : m_b2s->m_backglassOnImage.m_image;
+
+   // A display whose area of the artwork is transparent (the die cut of a grill, the window of a backbox) belongs
+   // *behind* the artwork: drawn before it, the openings of the artwork reveal the dot matrix and its opaque parts
+   // (mesh, frame, screws) cover it, which is how a real backbox shows a display behind its grill. The artwork tells
+   // us (see ArtworkHasOpening), there is nothing to set. It applies where it can be seen through, i.e. when the
+   // window is composited (the host display settings switch, ctx->isLayered) and our transparent parts shine
+   // through: opaque, the artwork would simply hide the display, so the shipped order (the display on top) is kept
+   const bool dmdBehindArtwork = TransparencyActive(ctx);
+   if (dmdBehindArtwork)
+      RenderDisplays(ctx, server, 0, backImage, true, true);
+
    // Draw background
    B2SImage& onImage = m_b2s->m_backglassOnImage;
    {
@@ -873,10 +1003,7 @@ bool B2SRenderer::RenderBackglass(VPXRenderContext2D* ctx, B2SServer* server)
    // Draw illuminations, scores and DMD overlays
    RenderBulbs(ctx, server, m_b2s->m_backglassIlluminations, elapsed, dualMode);
    RenderScores(ctx, server, m_b2s->m_backglassScores, elapsed);
-   const VPXTexture backImage = m_b2s->m_backglassImage.m_image ? m_b2s->m_backglassImage.m_image
-      : m_b2s->m_backglassOffImage.m_image                      ? m_b2s->m_backglassOffImage.m_image
-                                                                : m_b2s->m_backglassOnImage.m_image;
-   RenderDisplays(ctx, server, 0, backImage);
+   RenderDisplays(ctx, server, 0, backImage, false, dmdBehindArtwork); // The displays the artwork does not open over are drawn on top of it
 
    return true;
 }
@@ -911,16 +1038,54 @@ bool B2SRenderer::RenderScoreView(VPXRenderContext2D* ctx, B2SServer* server)
    return true;
 }
 
+// Whether the artwork a display is drawn on has an opening over the area of the display, so that the display
+// belongs behind it (see RenderBackglass). Sampled from the artwork and cached per (texture, area) pair, the
+// artwork of a table not changing while it runs
+bool B2SRenderer::ArtworkHasOpening(const VPXTexture artwork, const int x, const int y, const int w, const int h)
+{
+   for (const ArtworkOpening& cache : m_artworkOpenings)
+      if (cache.texture == artwork && cache.x == x && cache.y == y && cache.w == w && cache.h == h)
+         return cache.opening;
+
+   bool opening = false;
+   const VPXTextureInfo* const info = artwork != nullptr ? GetTextureInfo(artwork) : nullptr;
+   if (info != nullptr && info->data != nullptr && info->format == VPXTEXFMT_sRGBA8) // the sole format which carries an alpha channel: an artwork without one has no transparency to open
+   {
+      const int tx = info->width > 0 ? static_cast<int>(info->width) : 0, ty = info->height > 0 ? static_cast<int>(info->height) : 0;
+      const int left = std::clamp(x, 0, tx), top = std::clamp(y, 0, ty);
+      const int right = std::clamp(x + w, left, tx), bottom = std::clamp(y + h, top, ty);
+      int transparent = 0, samples = 0;
+      for (int row = top; row < bottom; row++) {
+         const uint8_t* const line = static_cast<const uint8_t*>(info->data) + static_cast<size_t>(row) * info->width * 4;
+         for (int col = left; col < right; col++)
+            if (line[col * 4 + 3] < 128)
+               ++transparent;
+         samples += right - left;
+      }
+      // A few transparent pixels are not an opening (soft edges, a softly matted artwork): the display is behind
+      // the artwork where the artwork is essentially absent over the area of the display, a clear majority of it
+      opening = samples > 0 && transparent * 4 >= samples;
+   }
+   if (m_artworkOpenings.size() < 16)
+      m_artworkOpenings.push_back(ArtworkOpening { artwork, x, y, w, h, opening });
+   return opening;
+}
+
 // Renders the <DMD> displays of the document targeted at this view, growing the overlay pool on
 // demand (a display presence in the document means enabled). Each display keeps the overlay of its
 // document index whatever its target, so that the overlay state (glass texture, uploaded frame,
 // bounds search) is not shared between the backglass and score view displays
-void B2SRenderer::RenderDisplays(VPXRenderContext2D* ctx, B2SServer* server, int target, VPXTexture backImage)
+void B2SRenderer::RenderDisplays(VPXRenderContext2D* ctx, B2SServer* server, int target, VPXTexture backImage, const bool behindArtworkPass, const bool allowBehindArtwork)
 {
    vector<B2SDMDDisplay>& displays = server->GetOverlayDoc().displays;
    for (size_t i = 0; i < displays.size(); i++)
    {
       if (displays[i].target != target)
+         continue;
+      // The displays are drawn in one of the two passes: the ones the artwork of the window opens over are drawn
+      // behind it, the others over it (see ArtworkHasOpening, and RenderBackglass for when it applies)
+      const bool behind = allowBehindArtwork && ArtworkHasOpening(backImage, displays[i].x, displays[i].y, displays[i].w, displays[i].h);
+      if (behind != behindArtworkPass)
          continue;
       while (i >= m_dmdOverlays.size())
          m_dmdOverlays.emplace_back(std::make_unique<DMDOverlay::Renderer>(m_vpxApi, m_resURIResolver));

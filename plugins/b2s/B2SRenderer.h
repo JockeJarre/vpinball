@@ -20,6 +20,22 @@
 namespace B2S
 {
 
+class B2SServer;
+
+// Whether our own drawing leaves the areas it does not cover untouched: our 'Transparent parts shine through'
+// setting. The server declares it through AncillaryRendererDef::isLayeredOverlay when the host collects the
+// renderers of a window, so that the host composites the less prioritized renderers below us, and the drawing
+// itself follows it: one and the same setting drives both, applied when the renderers are collected, i.e. at
+// table load (restarting the table is enough for a change to be honored)
+bool ShineThrough();
+void AnnounceHostCapabilities();
+
+// Whether the running host announced (VPXPI_MSG_HOST_FEATURES) that it composites the ancillary window renderers
+// and shares our layout of the extended structs: the only case where reading VPXRenderContext2D::isLayered and
+// writing AncillaryRendererDef::isLayeredOverlay into the host allocated arrays are safe. Off on hosts built
+// without these fields (the official builds), where the plugin keeps to the official layout end to end
+bool HostSupportsAncillaryLayering();
+
 class B2SRenderer final
 {
 public:
@@ -27,7 +43,10 @@ public:
    ~B2SRenderer();
 
    static void RegisterSettings(const MsgPluginAPI* const msgApi, unsigned int endpointId);
-   // Fills the renderer owned entries (ShowGrill, DualMode, UpgradedSegmentRendering) of the plugin
+   // Releases the plugin level message ids taken by RegisterSettings (to call from the plugin unload, the
+   // MsgPluginManager asserts about leaked message ids and subscriptions when the plugin is unloaded)
+   static void UnregisterSettings(const MsgPluginAPI* const msgApi);
+   // Fills the renderer owned entries (ShowGrill, DualMode, UpgradedSegmentRendering, ShineThrough) of the plugin
    // declared "settings" sheet, returns the number of items filled
    static int FillSettingsItems(PagedUIItemDef* items);
 
@@ -37,7 +56,15 @@ private:
    std::function<void()> ResolveRomPropUpdater(const std::vector<StateSrcId>& items, float* value, const B2SRomIDType romIdType, const int romId, const bool romInverted = false, const int romValue = 0) const;
    bool RenderBackglass(VPXRenderContext2D* context, class B2SServer* server);
    bool RenderScoreView(VPXRenderContext2D* context, class B2SServer* server);
-   void RenderDisplays(VPXRenderContext2D* ctx, B2SServer* server, int target, VPXTexture backImage);
+   void RenderDisplays(VPXRenderContext2D* ctx, B2SServer* server, int target, VPXTexture backImage, bool behindArtworkPass = false, bool allowBehindArtwork = false);
+
+   // Whether the artwork a display is drawn on has an opening over the area of the display, so that the display
+   // belongs behind it (see RenderBackglass). Sampled from the artwork and cached per (texture, area) pair, the
+   // artwork of a table not changing while it runs
+   bool ArtworkHasOpening(VPXTexture artwork, int x, int y, int w, int h);
+
+   struct ArtworkOpening { VPXTexture texture; int x, y, w, h; bool opening; };
+   vector<ArtworkOpening> m_artworkOpenings;
    void RenderBulbs(VPXRenderContext2D* ctx, const B2SServer* server, const vector<std::unique_ptr<B2SBulb>>& bulbs, float elapsed, B2SDualMode dualMode);
    void RenderScores(VPXRenderContext2D* ctx, B2SServer* server, const B2SScores& scores, float elapsed);
    void RenderLegacyScoreDisplay(VPXRenderContext2D* ctx, B2SServer* server, const B2SScore& reel, bool dream7, const std::vector<SegElementType>& segTypes,

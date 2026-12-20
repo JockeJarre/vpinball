@@ -80,7 +80,7 @@ namespace
    {
       int pos = 0;
       FillHeader(items[pos++], "Backglass Settings");
-      pos += B2SRenderer::FillSettingsItems(items + pos); // ShowGrill, DualMode, UpgradedSegmentRendering
+      pos += B2SRenderer::FillSettingsItems(items + pos); // ShowGrill, DualMode, UpgradedSegmentRendering, ShineThrough
       PagedUIItemDef& ledType = items[pos++];
       ledType = {};
       ledType.type = PAGEDUI_ITEM_ENUM;
@@ -365,6 +365,9 @@ B2SServer::B2SServer(const MsgPluginAPI* const msgApi, unsigned int endpointId, 
 
    m_msgApi->SubscribeMsg(m_endpointId, m_onGetAuxRendererId, OnGetRenderer, this);
    m_msgApi->BroadcastMsg(m_endpointId, m_onAuxRendererChgId, nullptr);
+   // Tell the user, in the log, what the running host can do about transparency, and hide the setting on hosts
+   // which can not: the host has sent its feature announcement, if it has one, right after loading the plugin
+   AnnounceHostCapabilities();
 
    // Locate the 'Switch' setter on the proxied PinMAME controller (used to pulse switches from animations)
    for (unsigned int i = 0; i < serverClassDef->nMembers; i++)
@@ -639,6 +642,12 @@ std::shared_ptr<B2STable> B2SServer::AcquireB2STable()
    return m_b2s;
 }
 
+// The stride of the host allocated entry array on a host without the isLayeredOverlay field (the official
+// layout): the end of the fields we share with it, computed by offsets (the struct is padded, sizeof arithmetic
+// on our own layout does not give it: 'sizeof(ours) - sizeof(int)' is 44, a stride belonging to no layout, which
+// writes every entry after the first at a 4 bytes offset from the host's slots and past the end of its array)
+static constexpr size_t OfficialRendererStride = offsetof(AncillaryRendererDef, Render) + sizeof(AncillaryRendererDef::Render);
+
 void B2SServer::OnGetRenderer(const unsigned int, void* userData, void* msgData)
 {
    auto me = static_cast<B2SServer*>(userData);
@@ -646,7 +655,33 @@ void B2SServer::OnGetRenderer(const unsigned int, void* userData, void* msgData)
    if ((msg->window == VPXWindowId::VPXWINDOW_Backglass) || (msg->window == VPXWindowId::VPXWINDOW_ScoreView))
    {
       if (msg->count < msg->maxEntryCount)
-         msg->entries[msg->count] = me->m_ancillaryRendererDef;
+      {
+         // The layered rendering capability follows the 'Transparent parts shine through' setting: opaque, we
+         // cover the window and the host spares drawing the less prioritized renderers below us; transparent, we
+         // leave untouched areas for them to shine through. The setting setter announces a renderer list
+         // refresh (see the hand rolled setting in B2SRenderer.cpp), so what is declared here is in step with
+         // what is really drawn
+         const AncillaryRendererDef& def = me->m_ancillaryRendererDef;
+         const bool layered = HostSupportsAncillaryLayering();
+         // The entries array is allocated by the host, whose layout of AncillaryRendererDef is its own: an official
+         // host has no isLayeredOverlay, its elements are 8 bytes smaller than ours. Indexing the array with our
+         // sizeof strides over the host's element (the stride applies to the whole array, not to the field we stop
+         // writing at), scrambling the neighbouring entries of the other renderer plugins and the host's heap.
+         // Index it as bytes, with the stride the announcing host uses, and write the shared prefix fields at
+         // their offsets (both layouts share them, the extended field sits at the end). The official stride is the
+         // end of the shared prefix, computed by offsets: 'sizeof(our struct) - sizeof(int)' is not it, our struct
+         // is padded to the pointer alignment on 64 bit (44, a stride belonging to no layout at all, which wrote
+         // every entry after the first past the host's slots and past the end of its array)
+         const size_t stride = layered ? sizeof(AncillaryRendererDef) : OfficialRendererStride;
+         unsigned char* entry = reinterpret_cast<unsigned char*>(msg->entries) + msg->count * stride;
+         *reinterpret_cast<decltype(AncillaryRendererDef::id)*>(entry + offsetof(AncillaryRendererDef, id)) = def.id;
+         *reinterpret_cast<decltype(AncillaryRendererDef::name)*>(entry + offsetof(AncillaryRendererDef, name)) = def.name;
+         *reinterpret_cast<decltype(AncillaryRendererDef::description)*>(entry + offsetof(AncillaryRendererDef, description)) = def.description;
+         *reinterpret_cast<decltype(AncillaryRendererDef::context)*>(entry + offsetof(AncillaryRendererDef, context)) = def.context;
+         *reinterpret_cast<decltype(AncillaryRendererDef::Render)*>(entry + offsetof(AncillaryRendererDef, Render)) = def.Render;
+         if (layered)
+            *reinterpret_cast<int*>(entry + offsetof(AncillaryRendererDef, isLayeredOverlay)) = ShineThrough() ? 1 : 0;
+      }
       msg->count++;
    }
 }
