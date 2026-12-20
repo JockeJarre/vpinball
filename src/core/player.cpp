@@ -271,6 +271,17 @@ Player::Player(PinTable *const table, const PlayMode playMode, LoadProgress &loa
       if (pluginEnabled)
       {
          plugin->Load(&m_pluginManager.GetMsgAPI());
+         // Announce to the plugin the extended API features this host build implements (see VPXPI_MSG_HOST_FEATURES):
+         // a plugin built against extended plugin headers must know whether the host shares its layout of the shared
+         // structs before it reads or writes the fields added at their end, so that it never touches memory the host
+         // did not allocate for it. Sent right after Load, when the plugin has registered its message handlers
+         {
+            const MsgPluginAPI& msgApi = m_pluginManager.GetMsgAPI();
+            const unsigned int featuresMsgId = msgApi.GetMsgID(VPXPI_NAMESPACE, VPXPI_MSG_HOST_FEATURES);
+            VPXHostFeaturesMsg featuresMsg { VPXPLUGIN_HOSTFEATURE_ANCILLARY_LAYERING, VPXPLUGIN_HOSTFEATURES_MAGIC }; // not const: the SendMsg 'data' parameter is a void*
+            msgApi.SendMsg(m_pluginAPI.GetVPXEndPointId(), featuresMsgId, plugin->m_endpointId, &featuresMsg);
+            msgApi.ReleaseMsgID(featuresMsgId);
+         }
       }
       else
       {
@@ -2304,7 +2315,10 @@ void Player::OnAuxRendererChanged(const unsigned int msgId, void* userData, void
                                                                         : "Topper"s;
       GetAncillaryRendererMsg getAuxRendererMsg { window, 0, 0, nullptr };
       m_msgApi->BroadcastMsg(me->m_pluginAPI.GetVPXEndPointId(), me->m_getAuxRendererId, &getAuxRendererMsg);
-      me->m_ancillaryWndRenderers[window].resize(getAuxRendererMsg.count);
+      // Value initialized on purpose: a plugin built against an older, smaller AncillaryRendererDef only fills
+      // the fields it knows, so the fields added later (isLayeredOverlay) must read as 0 (the behavior those
+      // plugins have: they cover the whole window) and not as whatever the allocation happened to hold
+      me->m_ancillaryWndRenderers[window].assign(getAuxRendererMsg.count, AncillaryRendererDef {});
       getAuxRendererMsg = { window, getAuxRendererMsg.count, 0, me->m_ancillaryWndRenderers[window].data() };
       m_msgApi->BroadcastMsg(me->m_pluginAPI.GetVPXEndPointId(), me->m_getAuxRendererId, &getAuxRendererMsg);
       auto& priorities = me->m_ancillaryWndRendererPriorities[window];
@@ -2321,6 +2335,11 @@ void Player::OnAuxRendererChanged(const unsigned int msgId, void* userData, void
          { return priorities[a.id] > priorities[b.id]; }); // Sort in descending order (first is the most wanted)
       std::erase_if(me->m_ancillaryWndRenderers[window],
          [&priorities](const AncillaryRendererDef &a) { return priorities[a.id] < 0; });
+      // Diagnostics: a renderer reaching the render loop with no render function crashes the app (a call through a
+      // null pointer), and it is not obvious which plugin handed such an entry: log the collected list
+      for (const auto& renderer : me->m_ancillaryWndRenderers[window])
+         PLOGI << "Collected ancillary renderer, window " << (int)window << ": id '" << (renderer.id ? renderer.id : "(null)")
+            << "', render " << (const void*)renderer.Render << ", layered overlay " << renderer.isLayeredOverlay;
    }
 }
 
