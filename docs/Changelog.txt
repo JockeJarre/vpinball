@@ -290,6 +290,18 @@ FEATURES:
 - the VPinMAME DIP switch dialog, the VPinMAME volume and the F4/F5 keys are replaced by table options in the InGameUI (with a notice if a changed DIP option needs a table restart)
 - the audio level of each source (PinMAME, other plugins, ...) can be adjusted in the InGameUI and is saved
 
+- B2S plugin: new 'Transparent parts shine through' setting (off by default). Turned on, the plugin declares itself a layered window renderer, and the backglass
+  artwork is no longer drawn opaque over the whole window: the dot matrix displays placed on the artwork are drawn *behind* it when that artwork has an opening
+  over their area (the die cut of a grill, the window of a backbox), as in a real backbox, and the plugins below (PinUp Player, ...) shine through the areas the
+  artwork leaves transparent. It takes effect with the 'Transparent Plugin Rendering' master switch on (see below)
+- the ancillary window renderers (the plugins drawing the backglass, the score view and the topper) can now be composited: the host draws every renderer claiming
+  the window, from the least to the most prioritized one of the display page 'Renderer priority' settings, all in one pass, so the less prioritized ones
+  (PinUp Player, ...) shine through the areas a renderer above them leaves untouched. Only the renderers declaring themselves layered take part in it (the B2S
+  plugin with 'Transparent parts shine through' on), the others keep the previous behavior: the most prioritized renderer claiming the window is the only one drawn
+- the 'Transparent Plugin Rendering' master switch (in game Display -> Backglass display page, ini key 'Player / AncillaryLayering', off by default, saved globally
+  or as a table override) turns the layered rendering of the ancillary window renderers off for all the plugins at once: off, no window is composited and the
+  renderers are told to draw opaquely, so the areas a transparent renderer would leave open show nothing. Applied live, no table reload needed
+
 - note that the old LiveUI/TweakUI is now split between a LiveEditor for editing, and the InGameUI to change all settings:
 
  - ESC (by default) now exits the table/player directly
@@ -361,6 +373,13 @@ FEATURES:
 
 FIXES:
 
+- ancillary window renderers: a renderer entry handed over without a render function is skipped (and reported in the log) instead of crashing the app through a
+  call to a null pointer; the collected renderer list is logged at startup to spot such an entry
+- B2S plugin: the renderer declaration handed to a host built with a smaller AncillaryRendererDef (an official build, which has no layered overlay field) indexes
+  the host's entries array as bytes, with the stride the host really uses (the struct is padded, so sizeof arithmetic on the plugin's own layout gives a stride
+  belonging to no layout, writing every entry past the host's slots and its heap); the extended fields of the plugin API (layered overlay declaration, layered
+  render contexts) are only touched after the host announced the matching capability (VPXPI_MSG_HOST_FEATURES, carrying a magic since message ids are shared
+  integers), the 'Transparent parts shine through' setting being hidden from the plugin settings page, and a line logged, on a host which can not honor it
 - fix SMAA looking worse compared to 10.7.X, and slightly improve its quality in general
 - ambient occlusion is now computed in linear view space (more accurate, also for rotated/sheared views)
 
