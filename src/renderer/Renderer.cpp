@@ -258,6 +258,9 @@ void Renderer::ApplyTableSettings()
    m_disableAO = m_table->GetSettings().GetPlayer_DisableAO();
    for (int wnd = VPXWindowId::VPXWINDOW_Backglass; wnd <= VPXWindowId::VPXWINDOW_Topper; wnd++)
       m_ancillaryWndRotation[wnd] = 90 * clamp(m_table->GetSettings().GetWindow_Rotation(wnd), 0, 3); // Setting is an index in the 0 / 90 / 180 / 270 literals
+   // Layering master switch of the ancillary window renderers: a contextual setting, applied live through
+   // SetAncillaryLayering, read here so that it is in step with the settings file at table load
+   m_ancillaryLayering = g_settingsService.GetActiveSettings().GetPlayer_AncillaryLayering();
    m_vrDesktop = static_cast<VRDesktopMode>(m_table->GetSettings().GetPlayerVR_DesktopDisplay());
    m_vrDesktopShrink = m_table->GetSettings().GetPlayerVR_ShrinkDesktopDisplay();
    m_FXAA = m_table->GetSettings().GetPlayer_FXAA();
@@ -2536,20 +2539,68 @@ void Renderer::RenderAncillaryWindow(VPXWindowId window, const VPX::RenderOutput
    // A quarter turn swaps what the renderers should lay out for, the projection then rotates it onto the output
    const int rotation = GetAncillaryContentRotation(window, output);
    const bool swapAxes = (rotation % 180) != 0;
+   const float contentW = static_cast<float>(swapAxes ? m_outputH : m_outputW);
+   const float contentH = static_cast<float>(swapAxes ? m_outputW : m_outputH);
    // Displays follow the output: like the desktop backdrop when embedded, up to the window's own headroom in a HDR window (no exposure there,
    // the HDR encoding below maps 1.0 to its SDR white), sRGB otherwise
    const DisplayOutput displayOutput = output.GetMode() == VPX::RenderOutput::OM_EMBEDDED ? GetBackdropDisplayOutput()
       : isOutputLinear ? DisplayOutput { ColorSpace::Tonemapped_HDR, output.GetWindow()->GetHDRHeadRoom() }
                        : kSDRWindowDisplayOutput;
-   VPXRenderContext2D& context = GetAncillaryRenderContext(
-      window, static_cast<float>(swapAxes ? m_outputH : m_outputW), static_cast<float>(swapAxes ? m_outputW : m_outputH), true, isOutputLinear, displayOutput, 0.f);
-   if (!suppressEmbeddedContent)
+   // The renderers are sorted by descending priority. By default the most prioritized one which claims the
+   // window is the one shown, and the less prioritized ones are not drawn at all (they would be covered).
+   // A renderer declaring 'isLayeredOverlay' (see AncillaryRendererDef) leaves the areas it does not draw
+   // untouched: such a window is composited, drawing every claiming renderer from the least to the most
+   // prioritized one, all in the very same pass, so each one alpha blends onto what the ones below it left,
+   // and those below shine through the untouched areas of the ones above them. Compositing therefore costs
+   // drawing the renderers which end up covered, which is the price of the feature and why it is declared by
+   // the renderers themselves. Since they are drawn in one pass, the content bounds kept are those of the last
+   // one drawn, that is of the most prioritized claimer, as in the non composited case.
+   // The user has to allow it, and a renderer has to be able to do it: the layering master switch (a live value, so
+   // no settings lookup in the render loop) turns the whole feature off for every renderer at once, and a window is
+   // composited only when at least one of the renderers claiming it declares that it draws with alpha and leaves
+   // areas untouched. Renderers which all cover their window therefore keep the shipped single renderer drawing, at
+   // no cost. Each renderer is told the state it has to draw for (VPXRenderContext2D::isLayered): declaring a
+   // layered renderer which then paints everything is only a waste, while leaving areas open in a window which is
+   // not composited would show the window clear.
+   const bool composited = m_ancillaryLayering && std::ranges::any_of(ancillaryWndRenderers,
+      [](const AncillaryRendererDef& renderer) { return renderer.isLayeredOverlay != 0; });
+   if (!composited)
    {
-      for (auto& renderer : ancillaryWndRenderers)
+      VPXRenderContext2D& context = GetAncillaryRenderContext(window, contentW, contentH, true, isOutputLinear, displayOutput, 0.f);
+      context.isLayered = 0; // A renderer which leaves areas untouched shows the window clear, not a renderer below
+      if (!suppressEmbeddedContent)
       {
-         rendered = renderer.Render(&context, renderer.context);
-         if (rendered)
-            break;
+         for (auto& renderer : ancillaryWndRenderers)
+         {
+            if (renderer.Render == nullptr) // Should not happen: an entry handed without a render function (a plugin built
+            {                               // against another layout leaves one here); skip it rather than call address zero
+               PLOGE << "Ancillary renderer '" << (renderer.id ? renderer.id : "(null)") << "' has no render function, skipping";
+               continue;
+            }
+            rendered = renderer.Render(&context, renderer.context);
+            if (rendered)
+               break;
+         }
+      }
+   }
+   else
+   {
+      for (int i = static_cast<int>(ancillaryWndRenderers.size()) - 1; i >= 0; --i)
+      {
+         const AncillaryRendererDef& renderer = ancillaryWndRenderers[i];
+         // Each renderer lays its own content out (it sets up its own source surface), so each one gets a
+         // freshly reset context, and the render state is reset between them: what one renderer leaves in the
+         // render states is not a starting point the next one should rely on
+         VPXRenderContext2D& context = GetAncillaryRenderContext(window, contentW, contentH, true, isOutputLinear, displayOutput, 0.f);
+         context.isLayered = 1; // The renderers below shine through the areas this one leaves untouched
+         rd->ResetRenderState();
+         if (renderer.Render == nullptr) // See above: skip, do not call address zero
+         {
+            PLOGE << "Ancillary renderer '" << (renderer.id ? renderer.id : "(null)") << "' has no render function, skipping";
+            continue;
+         }
+         if (renderer.Render(&context, renderer.context))
+            rendered = true;
       }
    }
    m_ancillaryWndRendered[window].store(rendered, std::memory_order_relaxed);
