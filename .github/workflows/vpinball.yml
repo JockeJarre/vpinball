@@ -9,7 +9,7 @@ on:
         required: false
         type: string
       targets:
-        description: 'Comma separated build keys to build (empty = full matrix). Keys are listed in the Matrix job log.'
+        description: 'Comma separated build keys to build (empty falls back to the BUILD_TARGETS repository variable, or the full matrix when that is unset too). Keys are listed in the Matrix job log.'
         required: false
         type: string
 
@@ -133,7 +133,13 @@ jobs:
           # Optional target filter: comma separated keys (whitespace tolerant, case insensitive).
           # Empty or missing = build the full matrix. Group names (desktop, dx, sbc, android,
           # ios, wasm) select every entry of that group. Unknown keys are reported and ignored.
+          # On manual runs an empty input falls back to the BUILD_TARGETS repository variable
+          # (Settings > Secrets and variables > Actions > Variables); push runs keep the full
+          # matrix (the vars context is not available outside workflow_dispatch anyway).
           TARGETS='${{ github.event.inputs.targets }}'
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -z "$TARGETS" ]]; then
+            TARGETS='${{ vars.BUILD_TARGETS }}'
+          fi
           TARGETS="$(echo "$TARGETS" | tr '[:upper:]' '[:lower:]')"
           if [[ -n "$TARGETS" ]]; then
             echo "Filtering the matrix to targets: $TARGETS"
