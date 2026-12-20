@@ -8,6 +8,10 @@ on:
         description: 'PR number to build (leave empty to build the selected branch)'
         required: false
         type: string
+      targets:
+        description: 'Comma separated build keys to build (empty = full matrix). Keys are listed in the Matrix job log.'
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.inputs.pr_number }}
@@ -85,51 +89,107 @@ jobs:
       dx: ${{ steps.matrix.outputs.dx }}
       sbc: ${{ steps.matrix.outputs.sbc }}
       android_flavors: ${{ steps.matrix.outputs.android_flavors }}
+      ios: ${{ steps.matrix.outputs.ios }}
+      wasm: ${{ steps.matrix.outputs.wasm }}
     steps:
       - id: matrix
         run: |
           if [[ "${{ needs.context.outputs.is_pr }}" != "true" ]]; then
             DESKTOP='{"include":[
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","standalone":true,"artifact_prefix":"VPinballX"},
-              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release","artifact_prefix":"VPinballX"},
-              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"x64","config":"Release","artifact_prefix":"VPinballX"},
-              {"os":"ubuntu-26.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release","artifact_prefix":"VPinballX"},
-              {"os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_GL"},
-              {"os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_GL"}
+              {"key":"vpinballx-legacy-bgfx-windows-x64","group":"desktop","os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
+              {"key":"vpinballx-legacy-bgfx-windows-x86","group":"desktop","os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
+              {"key":"vpinballx-windows-x64","group":"desktop","os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","standalone":true,"artifact_prefix":"VPinballX"},
+              {"key":"vpinballx-macos-arm64","group":"desktop","os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release","artifact_prefix":"VPinballX"},
+              {"key":"vpinballx-macos-x64","group":"desktop","os":"macos-15","type":"BGFX","platform":"macos","arch":"x64","config":"Release","artifact_prefix":"VPinballX"},
+              {"key":"vpinballx-linux-x64","group":"desktop","os":"ubuntu-26.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release","artifact_prefix":"VPinballX"},
+              {"key":"vpinballx-legacy-gl-windows-x64","group":"desktop","os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_GL"},
+              {"key":"vpinballx-legacy-gl-windows-x86","group":"desktop","os":"windows-2025-vs2026","type":"GL","platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_GL"}
             ]}'
             SBC='{"include":[
-              {"os":"ubuntu-26.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"},
-              {"os":"ubuntu-26.04-arm","type":"BGFX","board":"rk3588","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"}
+              {"key":"vpinballx-rpi-linux-aarch64","group":"sbc","os":"ubuntu-26.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"},
+              {"key":"vpinballx-rk3588-linux-aarch64","group":"sbc","os":"ubuntu-26.04-arm","type":"BGFX","board":"rk3588","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"}
             ]}'
             DX='{"include":[
-              {"platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"},
-              {"platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"}
+              {"key":"vpinballx-legacy-dx9-windows-x64","group":"dx","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"},
+              {"key":"vpinballx-legacy-dx9-windows-x86","group":"dx","platform":"windows","arch":"x86","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"}
             ]}'
             ANDROID_FLAVORS='["quest","mobile"]'
           else
             DESKTOP='{"include":[
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
-              {"os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","standalone":true,"artifact_prefix":"VPinballX"},
-              {"os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release","artifact_prefix":"VPinballX"},
-              {"os":"ubuntu-26.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release","artifact_prefix":"VPinballX"}
+              {"key":"vpinballx-legacy-bgfx-windows-x64","group":"desktop","os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_BGFX"},
+              {"key":"vpinballx-windows-x64","group":"desktop","os":"windows-2025-vs2026","type":"BGFX","platform":"windows","arch":"x64","config":"Release","standalone":true,"artifact_prefix":"VPinballX"},
+              {"key":"vpinballx-macos-arm64","group":"desktop","os":"macos-15","type":"BGFX","platform":"macos","arch":"arm64","config":"Release","artifact_prefix":"VPinballX"},
+              {"key":"vpinballx-linux-x64","group":"desktop","os":"ubuntu-26.04","type":"BGFX","platform":"linux","arch":"x64","config":"Release","artifact_prefix":"VPinballX"}
             ]}'
             SBC='{"include":[
-              {"os":"ubuntu-26.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"}
+              {"key":"vpinballx-rpi-linux-aarch64","group":"sbc","os":"ubuntu-26.04-arm","type":"BGFX","board":"rpi","platform":"linux","arch":"aarch64","config":"Release","artifact_prefix":"VPinballX"}
             ]}'
             DX='{"include":[
-              {"platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"}
+              {"key":"vpinballx-legacy-dx9-windows-x64","group":"dx","platform":"windows","arch":"x64","config":"Release","artifact_prefix":"VPinballX-Legacy_DX9"}
             ]}'
             ANDROID_FLAVORS='["mobile"]'
           fi
+
+          # Optional target filter: comma separated keys (whitespace tolerant, case insensitive).
+          # Empty or missing = build the full matrix. Group names (desktop, dx, sbc, android,
+          # ios, wasm) select every entry of that group. Unknown keys are reported and ignored.
+          TARGETS='${{ github.event.inputs.targets }}'
+          TARGETS="$(echo "$TARGETS" | tr '[:upper:]' '[:lower:]')"
+          if [[ -n "$TARGETS" ]]; then
+            echo "Filtering the matrix to targets: $TARGETS"
+            FILTER() { # $1 = json include list, $2 = group name
+              echo "$1" | jq -c --arg t "$TARGETS" --arg g "$2" '{include: [.include[] | select(
+                (.key | ascii_downcase | (. as $k | ($t | split(",")) | index($k)) != null)
+                or ($t | split(",") | index($g)) != null)]}'
+            }
+            DESKTOP=$(FILTER "$DESKTOP" desktop)
+            SBC=$(FILTER "$SBC" sbc)
+            DX=$(FILTER "$DX" dx)
+            ANDROID_FLAVORS=$(echo "$ANDROID_FLAVORS" | jq -c --arg t "$TARGETS" '
+              map(select((. | ascii_downcase) as $f | ($t | split(",")) | index($f) != null or ($t | split(",") | index("android")) != null))')
+            # Report unknown tokens so a typo fails loudly instead of silently building nothing
+            ALL_KEYS=$(
+              echo "$DESKTOP" | jq -r '.include[]?.key // empty'
+              echo "$SBC" | jq -r '.include[]?.key // empty'
+              echo "$DX" | jq -r '.include[]?.key // empty'
+              echo "$ANDROID_FLAVORS" | jq -r '.[]?'
+            )
+            for tok in $(echo "$TARGETS" | tr ',' ' '); do
+              if ! echo "desktop dx sbc android ios wasm" | grep -qw -- "$tok" \
+                && ! echo "$ALL_KEYS" | grep -qxF -- "$tok"; then
+                echo "::warning::Unknown target '$tok' (no build matches it)"
+              fi
+            done
+          fi
+
           echo "desktop=$(echo "$DESKTOP" | jq -c .)" >> $GITHUB_OUTPUT
           echo "dx=$(echo "$DX" | jq -c .)" >> $GITHUB_OUTPUT
           echo "sbc=$(echo "$SBC" | jq -c .)" >> $GITHUB_OUTPUT
           echo "android_flavors=${ANDROID_FLAVORS}" >> $GITHUB_OUTPUT
+          # ios and wasm are single-entry builds; their group name selects them, an empty
+          # filter keeps them
+          if [[ -z "$TARGETS" ]] || echo ",$TARGETS," | grep -qE ',(ios|all),'; then
+            echo "ios=true" >> $GITHUB_OUTPUT
+          else
+            echo "ios=false" >> $GITHUB_OUTPUT
+          fi
+          if [[ -z "$TARGETS" ]] || echo ",$TARGETS," | grep -qE ',(wasm|all),'; then
+            echo "wasm=true" >> $GITHUB_OUTPUT
+          else
+            echo "wasm=false" >> $GITHUB_OUTPUT
+          fi
+          {
+            echo "### Build matrix"
+            echo ""
+            echo '```json'
+            echo "$DESKTOP" | jq .
+            echo "$DX" | jq .
+            echo "$SBC" | jq .
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
 
   build-desktop:
-    name: Build ${{ matrix.artifact_prefix }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
+    name: Build ${{ matrix.key }} (${{ matrix.artifact_prefix }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }})
     runs-on: ${{ matrix.os }}
     needs: [ context, version, matrix ]
     env:
@@ -325,7 +385,7 @@ jobs:
           archive: false
 
   build-dx:
-    name: Build ${{ matrix.artifact_prefix }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
+    name: Build ${{ matrix.key }} (${{ matrix.artifact_prefix }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }})
     runs-on: windows-2025-vs2026
     needs: [ context, version, matrix ]
     env:
@@ -417,7 +477,7 @@ jobs:
           archive: false
 
   build-sbc:
-    name: Build ${{ matrix.artifact_prefix }}-${{ matrix.board }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }}
+    name: Build ${{ matrix.key }} (${{ matrix.artifact_prefix }}-${{ matrix.board }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.config }})
     runs-on: ${{ matrix.os }}
     needs: [ context, version, matrix ]
     env:
@@ -495,7 +555,8 @@ jobs:
   build-ios:
     name: Build VPinballX-ios-${{ matrix.config }}
     runs-on: xcode-27
-    needs: [ context, version ]
+    needs: [ context, version, matrix ]
+    if: needs.matrix.outputs.ios == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -696,7 +757,8 @@ jobs:
   build-wasm:
     name: Build VPinballX-wasm-${{ matrix.config }}
     runs-on: ubuntu-26.04
-    needs: [ context, version ]
+    needs: [ context, version, matrix ]
+    if: needs.matrix.outputs.wasm == 'true'
     strategy:
       fail-fast: false
       matrix:
