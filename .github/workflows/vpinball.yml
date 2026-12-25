@@ -131,13 +131,12 @@ jobs:
           fi
 
           # Optional target filter: comma separated keys (whitespace tolerant, case insensitive).
-          # Empty or missing = build the full matrix. Group names (desktop, dx, sbc, android,
-          # ios, wasm) select every entry of that group. Unknown keys are reported and ignored.
-          # On manual runs an empty input falls back to the BUILD_TARGETS repository variable
-          # (Settings > Secrets and variables > Actions > Variables); push runs keep the full
-          # matrix (the vars context is not available outside workflow_dispatch anyway).
+          # Group names (desktop, dx, sbc, android, ios, wasm) select every entry of that group.
+          # Unknown keys are reported and ignored. An empty input falls back to the BUILD_TARGETS
+          # repository variable (Settings > Secrets and variables > Actions > Variables), on every
+          # event, and an unset variable builds the full matrix.
           TARGETS='${{ github.event.inputs.targets }}'
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -z "$TARGETS" ]]; then
+          if [[ -z "$TARGETS" ]]; then
             TARGETS='${{ vars.BUILD_TARGETS }}'
           fi
           TARGETS="$(echo "$TARGETS" | tr '[:upper:]' '[:lower:]')"
